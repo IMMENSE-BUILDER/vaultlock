@@ -1,0 +1,42 @@
+[package]
+name = "vaultlock"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight, secure local file and folder locker using Argon2id and XChaCha20-Poly1305"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "vaultlock"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vaultlock"
+path = "src/main.rs"
+
+[[bin]]
+name = "vaultlock-cli"
+path = "src/bin/vaultlock-cli.rs"
+
+[dependencies]
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "system_fonts",
+] }
+getrandom = "0.4.4"
+rfd = { version = "0.18.0", default-features = false, features = ["common-controls-v6"] }
+rpassword = "8.0.0"
+tar = "0.4.47"
+thiserror = "2.0.24"
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

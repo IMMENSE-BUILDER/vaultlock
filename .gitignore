@@ -1,0 +1,7 @@
+/target/
+*.vlock
+.vaultlock-tmp-*
+.vaultlock-extract-*
+*.log
+.DS_Store
+Thumbs.db
