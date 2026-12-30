@@ -148,6 +148,9 @@ pub fn inspect_header(vault_path: &Path) -> Result<(VaultHeader, u64)> {
     }
     let mut file = File::open(vault_path)?;
     if !has_legacy_magic(&mut file)? {
+        if meta.len() < V2_ENVELOPE_LEN as u64 {
+            return Err(VaultError::InvalidMagic);
+        }
         return Err(VaultError::OpaqueHeader);
     }
     let (header, _) = VaultHeader::read_from(&mut file)?;

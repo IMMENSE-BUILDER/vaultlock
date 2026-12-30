@@ -6,7 +6,8 @@ use tar::{Builder, EntryType, Header};
 use vaultlock::archive::{extract_folder, validate_archive_path, validate_single_component};
 use vaultlock::crypto::{ChunkDecryptReader, ChunkEncryptWriter, derive_key};
 use vaultlock::format::{
-    HEADER_LEN, KdfParams, MIN_CHUNK_SIZE, MIN_M_COST_KIB, PayloadKind, VaultHeader,
+    HEADER_LEN, KdfParams, MIN_CHUNK_SIZE, MIN_M_COST_KIB, PayloadKind, V2_ENVELOPE_LEN,
+    VaultHeader,
 };
 use vaultlock::{
     LockOptions, UnlockOptions, VaultError, VaultFormat, inspect_header, inspect_vault,
@@ -568,6 +569,24 @@ fn corrupt_inner_filename_rejected_on_single_file() {
     let err = unlock_path(&opts, "pw", None, |_| {}).unwrap_err();
     assert!(matches!(err, VaultError::UnsafePath(_)));
     assert!(!has_leftover_temp(&out_dir));
+}
+
+#[test]
+fn inspect_header_rejects_non_legacy_file_shorter_than_the_opaque_envelope() {
+    let tmp = TestDir::new("short-header");
+    let path = tmp.path().join("truncated.dat");
+    let envelope = [0; V2_ENVELOPE_LEN];
+    fs::write(&path, &envelope[..V2_ENVELOPE_LEN - 1]).unwrap();
+    assert!(matches!(
+        inspect_header(&path),
+        Err(VaultError::InvalidMagic)
+    ));
+
+    fs::write(&path, envelope).unwrap();
+    assert!(matches!(
+        inspect_header(&path),
+        Err(VaultError::OpaqueHeader)
+    ));
 }
 
 #[test]
