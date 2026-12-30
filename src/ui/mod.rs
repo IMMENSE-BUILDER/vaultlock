@@ -1,18 +1,18 @@
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, Vec2,
+    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use vaultlock::{
     LockOptions, OperationPhase, OperationReport, PathStats, PayloadKind, ProgressUpdate,
-    SecurityProfile, UnlockOptions, VaultHeader, VaultInspection, default_lock_output,
-    default_unlock_dir, human_bytes, inspect_header, inspect_vault, is_vault_extension, lock_path,
+    SecurityProfile, UnlockOptions, VaultError, VaultHeader, VaultInspection, default_unlock_dir,
+    human_bytes, inspect_header, inspect_vault, is_vault_extension, lock_dual_path, lock_path,
     measure_path, password_strength, unlock_path,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -21,25 +21,19 @@ use zeroize::{Zeroize, Zeroizing};
 enum AppTab {
     Lock,
     Unlock,
-    Inspect,
 }
 
 #[derive(Debug, Clone)]
 enum TargetInfo {
     Scanning,
     FileOrFolder(PathStats),
-    Vault {
-        header: VaultHeader,
-        file_size: u64,
-    },
+    Vault { header: VaultHeader, file_size: u64 },
+    OpaqueFile,
     Error(String),
 }
 
 enum ScanMsg {
-    Done {
-        seq: u64,
-        info: TargetInfo,
-    },
+    Done { seq: u64, info: TargetInfo },
 }
 
 enum WorkerMsg {
@@ -57,6 +51,7 @@ struct ActiveJob {
     bytes_total: u64,
     cancel: Arc<AtomicBool>,
     rx: Receiver<WorkerMsg>,
+    discard_results: bool,
 }
 
 enum ResultBanner {
@@ -148,11 +143,12 @@ pub struct VaultLockApp {
     // Lock options
     lock_password: String,
     lock_confirm: String,
-    lock_output: Option<PathBuf>,
-    profile: SecurityProfile,
+    vault_dir: Option<PathBuf>,
     delete_original_on_lock: bool,
-    overwrite_on_lock: bool,
-    show_lock_options: bool,
+    hidden_enabled: bool,
+    hidden_path: Option<PathBuf>,
+    hidden_password: String,
+    hidden_confirm: String,
 
     // Unlock options
     unlock_password: String,
@@ -162,16 +158,15 @@ pub struct VaultLockApp {
     show_unlock_options: bool,
 
     // Inspect options & result
-    inspect_password: String,
     inspection: Option<VaultInspection>,
     inspect_filter: String,
 
     // Shared UI state
-    show_passwords: bool,
     confirm_destructive_modal: Option<AppTab>,
     active_job: Option<ActiveJob>,
     banner: Option<ResultBanner>,
     styled_dark: Option<bool>,
+    last_activity: Instant,
 }
 
 impl VaultLockApp {
@@ -185,24 +180,24 @@ impl VaultLockApp {
             scan_rx: None,
             lock_password: String::new(),
             lock_confirm: String::new(),
-            lock_output: None,
-            profile: SecurityProfile::Standard,
+            vault_dir: None,
             delete_original_on_lock: false,
-            overwrite_on_lock: false,
-            show_lock_options: false,
+            hidden_enabled: false,
+            hidden_path: None,
+            hidden_password: String::new(),
+            hidden_confirm: String::new(),
             unlock_password: String::new(),
             unlock_output_dir: None,
             delete_vault_on_unlock: false,
             overwrite_on_unlock: false,
             show_unlock_options: false,
-            inspect_password: String::new(),
             inspection: None,
             inspect_filter: String::new(),
-            show_passwords: false,
             confirm_destructive_modal: None,
             active_job: None,
             banner: None,
             styled_dark: None,
+            last_activity: Instant::now(),
         };
         if let Some(path) = initial_path {
             app.set_target(path, true);
@@ -214,31 +209,23 @@ impl VaultLockApp {
         self.lock_password.zeroize();
         self.lock_confirm.zeroize();
         self.unlock_password.zeroize();
-        self.inspect_password.zeroize();
-        self.show_passwords = false;
+        self.hidden_password.zeroize();
+        self.hidden_confirm.zeroize();
     }
 
     fn set_target(&mut self, path: PathBuf, auto_switch_tab: bool) {
         self.banner = None;
         self.inspection = None;
         self.inspect_filter.clear();
-        let is_vault = is_vault_extension(&path);
-
-        if auto_switch_tab {
-            if is_vault {
-                if self.tab == AppTab::Lock {
-                    self.tab = AppTab::Unlock;
-                }
-            } else {
-                self.tab = AppTab::Lock;
-            }
+        self.clear_secrets();
+        if auto_switch_tab && is_vault_extension(&path) {
+            self.tab = AppTab::Unlock;
         }
+        let is_vault = self.tab == AppTab::Unlock;
 
         if is_vault {
             self.unlock_output_dir = Some(default_unlock_dir(&path));
-            self.lock_output = None;
         } else {
-            self.lock_output = Some(default_lock_output(&path));
             self.unlock_output_dir = None;
         }
 
@@ -253,6 +240,9 @@ impl VaultLockApp {
             let info = if is_vault {
                 match inspect_header(&path) {
                     Ok((header, file_size)) => TargetInfo::Vault { header, file_size },
+                    Err(VaultError::OpaqueHeader | VaultError::InvalidMagic) => {
+                        TargetInfo::OpaqueFile
+                    }
                     Err(e) => TargetInfo::Error(e.to_string()),
                 }
             } else {
@@ -269,12 +259,57 @@ impl VaultLockApp {
         self.target_path = None;
         self.target_info = None;
         self.scan_rx = None;
-        self.lock_output = None;
+        self.vault_dir = None;
         self.unlock_output_dir = None;
         self.inspection = None;
         self.inspect_filter.clear();
         self.banner = None;
+        self.hidden_path = None;
+        self.hidden_enabled = false;
+        self.delete_original_on_lock = false;
+        self.delete_vault_on_unlock = false;
+        self.overwrite_on_unlock = false;
+        self.show_unlock_options = false;
+        self.confirm_destructive_modal = None;
+        if let Some(job) = &mut self.active_job {
+            job.cancel.store(true, Ordering::Relaxed);
+            job.discard_results = true;
+        }
         self.clear_secrets();
+    }
+
+    fn clear_when_idle(&mut self, ctx: &egui::Context) {
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+        let active = ctx.input(|i| {
+            !i.raw.dropped_files.is_empty()
+                || i.raw.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Ime(_)
+                            | egui::Event::PointerMoved(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::MouseMoved(_)
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Touch { .. }
+                    )
+                })
+        });
+        if active || self.active_job.is_some() {
+            self.last_activity = Instant::now();
+        }
+        if self.active_job.is_none() {
+            let remaining = IDLE_TIMEOUT.saturating_sub(self.last_activity.elapsed());
+            if remaining.is_zero() {
+                self.clear_target();
+                self.last_activity = Instant::now();
+                ctx.request_repaint_after(IDLE_TIMEOUT);
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
@@ -348,12 +383,18 @@ impl VaultLockApp {
             {
                 self.target_info = Some(info);
                 self.scan_rx = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
 
         let mut finished = false;
         if let Some(job) = &mut self.active_job {
             while let Ok(msg) = job.rx.try_recv() {
+                if job.discard_results {
+                    finished |= !matches!(msg, WorkerMsg::Progress(_));
+                    continue;
+                }
                 match msg {
                     WorkerMsg::Progress(u) => {
                         job.phase = u.phase;
@@ -459,6 +500,7 @@ impl VaultLockApp {
         if finished {
             self.active_job = None;
             self.clear_secrets();
+            self.last_activity = Instant::now();
         }
     }
 
@@ -479,13 +521,23 @@ impl VaultLockApp {
         let Some(input) = self.target_path.clone() else {
             return;
         };
-        let mut opts = LockOptions::new(input, self.profile.params());
-        opts.output = self.lock_output.clone();
-        opts.overwrite = self.overwrite_on_lock;
+        let mut opts = LockOptions::new(input, SecurityProfile::Standard.params());
+        opts.vault_dir = self.vault_dir.clone();
         opts.delete_original = self.delete_original_on_lock;
 
         let password = Zeroizing::new(std::mem::take(&mut self.lock_password));
+        let hidden = self
+            .hidden_path
+            .clone()
+            .filter(|_| self.hidden_enabled)
+            .map(|path| {
+                (
+                    path,
+                    Zeroizing::new(std::mem::take(&mut self.hidden_password)),
+                )
+            });
         self.lock_confirm.zeroize();
+        self.hidden_confirm.zeroize();
         self.banner = None;
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -501,15 +553,28 @@ impl VaultLockApp {
             bytes_total: 0,
             cancel,
             rx,
+            discard_results: false,
         });
 
         thread::spawn(move || {
             let tx_prog = tx.clone();
             let prog_ctx = repaint_ctx.clone();
-            let res = lock_path(&opts, &password, Some(&cancel_worker), |u| {
+            let progress = |u| {
                 let _ = tx_prog.send(WorkerMsg::Progress(u));
                 prog_ctx.request_repaint();
-            })
+            };
+            let res = if let Some((path, hidden_password)) = hidden {
+                lock_dual_path(
+                    &opts,
+                    &password,
+                    &path,
+                    &hidden_password,
+                    Some(&cancel_worker),
+                    progress,
+                )
+            } else {
+                lock_path(&opts, &password, Some(&cancel_worker), progress)
+            }
             .map_err(|e| e.to_string());
             let _ = tx.send(WorkerMsg::LockDone(res));
             repaint_ctx.request_repaint();
@@ -527,6 +592,7 @@ impl VaultLockApp {
 
         let password = Zeroizing::new(std::mem::take(&mut self.unlock_password));
         self.banner = None;
+        self.inspection = None;
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
@@ -541,6 +607,7 @@ impl VaultLockApp {
             bytes_total: 0,
             cancel,
             rx,
+            discard_results: false,
         });
 
         thread::spawn(move || {
@@ -560,7 +627,7 @@ impl VaultLockApp {
         let Some(vault) = self.target_path.clone() else {
             return;
         };
-        let password = Zeroizing::new(std::mem::take(&mut self.inspect_password));
+        let password = Zeroizing::new(std::mem::take(&mut self.unlock_password));
         self.banner = None;
         self.inspection = None;
 
@@ -577,6 +644,7 @@ impl VaultLockApp {
             bytes_total: 0,
             cancel,
             rx,
+            discard_results: false,
         });
 
         thread::spawn(move || {
@@ -599,19 +667,22 @@ impl VaultLockApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(
-                    RichText::new("VaultLock")
+                    RichText::new("File Utility")
                         .size(19.0)
                         .strong()
                         .color(p.text),
                 );
                 ui.label(
-                    RichText::new("Argon2id  ·  XChaCha20-Poly1305  ·  Local-only")
+                    RichText::new("Lock or open local files")
                         .size(11.0)
                         .color(p.muted),
                 );
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Clear").clicked() {
+                    self.clear_target();
+                }
                 let theme_label = if self.dark_mode { "Light" } else { "Dark" };
                 let btn = egui::Button::new(RichText::new(theme_label).size(12.0).color(p.muted))
                     .fill(p.card)
@@ -632,19 +703,19 @@ impl VaultLockApp {
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
-                ui.columns(3, |cols| {
-                    let tabs = [
-                        (AppTab::Lock, "Lock"),
-                        (AppTab::Unlock, "Unlock"),
-                        (AppTab::Inspect, "Verify & List"),
-                    ];
+                ui.columns(2, |cols| {
+                    let tabs = [(AppTab::Lock, "Lock"), (AppTab::Unlock, "Unlock")];
                     for (idx, (tab, label)) in tabs.into_iter().enumerate() {
                         let col_ui = &mut cols[idx];
                         let selected = self.tab == tab;
                         let desired = Vec2::new(col_ui.available_width(), 30.0);
                         let (rect, response) = col_ui.allocate_exact_size(
                             desired,
-                            if !busy { Sense::click() } else { Sense::hover() },
+                            if !busy {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
                         );
                         let fill = if selected {
                             p.accent
@@ -664,10 +735,7 @@ impl VaultLockApp {
                             .painter()
                             .rect_filled(rect, CornerRadius::same(8), fill);
                         let galley = egui::WidgetText::from(
-                            RichText::new(label)
-                                .size(13.5)
-                                .strong()
-                                .color(text_color),
+                            RichText::new(label).size(13.5).strong().color(text_color),
                         )
                         .into_galley(
                             col_ui,
@@ -681,9 +749,8 @@ impl VaultLockApp {
                             col_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if !busy && response.clicked() && !selected {
+                            self.clear_target();
                             self.tab = tab;
-                            self.banner = None;
-                            self.inspection = None;
                         }
                     }
                 });
@@ -693,11 +760,7 @@ impl VaultLockApp {
     fn render_target_card(&mut self, ui: &mut egui::Ui, p: Palette, hovering_file: bool) {
         let busy = self.active_job.is_some();
         let border_color = if hovering_file { p.accent } else { p.border };
-        let fill_color = if hovering_file {
-            p.accent_soft
-        } else {
-            p.card
-        };
+        let fill_color = if hovering_file { p.accent_soft } else { p.card };
         let stroke_w = if hovering_file { 2.0 } else { 1.0 };
 
         Frame::new()
@@ -712,7 +775,7 @@ impl VaultLockApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(16.0);
                         ui.label(
-                            RichText::new("Release to load into VaultLock")
+                            RichText::new("Release to select")
                                 .size(15.0)
                                 .strong()
                                 .color(p.accent),
@@ -726,14 +789,13 @@ impl VaultLockApp {
                     ui.vertical_centered(|ui| {
                         let empty_icon = match self.tab {
                             AppTab::Lock => TargetIcon::Folder,
-                            AppTab::Unlock | AppTab::Inspect => TargetIcon::Vault,
+                            AppTab::Unlock => TargetIcon::Vault,
                         };
                         draw_target_icon(ui, empty_icon, p, 32.0);
                         ui.add_space(4.0);
                         let headline = match self.tab {
                             AppTab::Lock => "Drop a file or folder here to lock",
-                            AppTab::Unlock => "Drop a .vlock vault here to unlock",
-                            AppTab::Inspect => "Drop a .vlock vault here to verify & list",
+                            AppTab::Unlock => "Drop a vault file here",
                         };
                         ui.label(RichText::new(headline).size(14.5).strong().color(p.text));
                         ui.label(
@@ -779,9 +841,7 @@ impl VaultLockApp {
                                     .min_size(Vec2::new(146.0, 30.0)),
                             )
                             .clicked()
-                            && let Some(picked) = rfd::FileDialog::new()
-                                .add_filter("VaultLock Vault", &["vlock"])
-                                .pick_file()
+                            && let Some(picked) = rfd::FileDialog::new().pick_file()
                         {
                             self.set_target(picked, false);
                         }
@@ -793,7 +853,7 @@ impl VaultLockApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.to_string_lossy().to_string());
-                let is_vault = is_vault_extension(&path);
+                let is_vault = self.tab == AppTab::Unlock;
 
                 ui.horizontal(|ui| {
                     let badge_kind = if is_vault {
@@ -842,6 +902,9 @@ impl VaultLockApp {
                                 );
                                 ui.label(RichText::new(meta_line).size(11.5).color(p.accent));
                             }
+                            Some(TargetInfo::OpaqueFile) => {
+                                ui.label(RichText::new("Enter a password to open or verify").size(11.5).color(p.muted));
+                            }
                             Some(TargetInfo::Error(err)) => {
                                 ui.label(RichText::new(err).size(11.5).color(p.danger));
                             }
@@ -865,202 +928,99 @@ impl VaultLockApp {
 
     fn render_lock_panel(&mut self, ui: &mut egui::Ui, p: Palette, ctx: &egui::Context) {
         let busy = self.active_job.is_some();
-        let target_valid = matches!(self.target_info, Some(TargetInfo::FileOrFolder(_)));
-        let is_dir = matches!(
-            self.target_info,
-            Some(TargetInfo::FileOrFolder(s)) if s.is_dir
-        );
-        let mut submit_by_enter = false;
-
         card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Encryption Password").size(13.0).strong().color(p.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let eye = if self.show_passwords { "Hide" } else { "Show" };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(eye).size(11.5).color(p.muted))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                        )
-                        .clicked()
-                    {
-                        self.show_passwords = !self.show_passwords;
-                    }
-                });
-            });
-
-            let _pw_resp = ui.add_enabled(
-                !busy,
-                egui::TextEdit::singleline(&mut self.lock_password)
-                    .id_salt("lock_pw_primary")
-                    .password(!self.show_passwords)
-                    .hint_text("Choose a strong password or passphrase")
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 8)),
-            );
-
-            let (score, hint) = password_strength(&self.lock_password);
-            render_strength_meter(ui, p, score, hint);
-
-            ui.add_space(2.0);
-            ui.label(RichText::new("Confirm Password").size(12.5).color(p.muted));
-            let confirm_resp = ui.add_enabled(
-                !busy,
-                egui::TextEdit::singleline(&mut self.lock_confirm)
-                    .id_salt("lock_pw_confirm")
-                    .password(!self.show_passwords)
-                    .hint_text("Re-enter password")
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 8)),
-            );
-            if confirm_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                submit_by_enter = true;
-            }
-
-            let passwords_match =
-                !self.lock_password.is_empty() && self.lock_password == self.lock_confirm;
-            if !self.lock_confirm.is_empty() {
-                if passwords_match {
-                    ui.label(RichText::new("Passwords match").size(11.5).color(p.success));
-                } else {
-                    ui.label(
-                        RichText::new("Passwords do not match")
-                            .size(11.5)
-                            .color(p.danger),
-                    );
+            ui.add_enabled_ui(!busy, |ui| {
+                private_text_edit(ui, &mut self.lock_password, "Password", true);
+                let (score, hint) = password_strength(&self.lock_password);
+                render_strength_meter(ui, p, score, hint);
+                private_text_edit(ui, &mut self.lock_confirm, "Confirm password", true);
+                if !self.lock_confirm.is_empty() && self.lock_confirm != self.lock_password {
+                    ui.colored_label(p.danger, "Passwords do not match");
                 }
-            }
 
-            if self.target_path.is_some() {
-                ui.add_space(6.0);
                 ui.separator();
-                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Save as:").size(12.0).color(p.muted));
-                    let out_display = self
-                        .lock_output
-                        .as_ref()
-                        .map(|o| shorten_middle(&o.to_string_lossy(), 44))
-                        .unwrap_or_else(|| "—".to_string());
-                    ui.label(RichText::new(out_display).size(12.0).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                egui::Button::new(RichText::new("Change…").size(11.5)),
-                            )
-                            .clicked()
-                        {
-                            let mut dlg = rfd::FileDialog::new()
-                                .add_filter("VaultLock Vault", &["vlock"]);
-                            if let Some(cur) = &self.lock_output {
-                                if let Some(parent) = cur.parent() {
-                                    dlg = dlg.set_directory(parent);
-                                }
-                                if let Some(name) = cur.file_name() {
-                                    dlg = dlg.set_file_name(name.to_string_lossy());
-                                }
-                            }
-                            if let Some(picked) = dlg.save_file() {
-                                let final_out = if is_vault_extension(&picked) {
-                                    picked
-                                } else {
-                                    picked.with_extension("vlock")
-                                };
-                                self.lock_output = Some(final_out);
-                            }
-                        }
-                    });
-                });
-            }
-        });
-
-        ui.add_space(8.0);
-        card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let header_label = if self.show_lock_options {
-                "Security & Options  ▾".to_string()
-            } else {
-                format!("Security & Options  ·  {}  ▸", self.profile.label())
-            };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(header_label).size(12.5).strong().color(p.text))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE),
-                )
-                .clicked()
-            {
-                self.show_lock_options = !self.show_lock_options;
-            }
-
-            if self.show_lock_options {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Argon2id Strength Preset")
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                ui.horizontal(|ui| {
-                    for preset in [
-                        SecurityProfile::Standard,
-                        SecurityProfile::High,
-                        SecurityProfile::Paranoid,
-                    ] {
-                        let active = self.profile == preset;
-                        let btn = egui::Button::new(
-                            RichText::new(preset.label())
-                                .size(12.0)
-                                .color(if active { p.accent_text } else { p.text }),
-                        )
-                        .fill(if active { p.accent } else { p.input_bg })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if active { p.accent } else { p.border },
-                        ));
-                        if ui.add_enabled(!busy, btn).clicked() {
-                            self.profile = preset;
-                        }
+                    ui.label("Saves as a randomly named .dat file");
+                    if ui.button("Choose vault folder…").clicked()
+                        && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.vault_dir = Some(folder);
                     }
                 });
-                ui.label(
-                    RichText::new(self.profile.description())
-                        .size(11.5)
-                        .color(p.muted),
-                );
-                ui.add_space(4.0);
+                if let Some(dir) = &self.vault_dir {
+                    ui.label(shorten_middle(&dir.to_string_lossy(), 55));
+                } else {
+                    ui.label(RichText::new("Default location: next to the input").color(p.muted));
+                }
                 ui.checkbox(
                     &mut self.delete_original_on_lock,
-                    "Delete original after verified lock (skips Recycle Bin)",
+                    "Delete original after locking",
                 );
                 if self.delete_original_on_lock {
                     warning_box(
                         ui,
                         p,
-                        "Original files are permanently deleted after the vault is written & synced. Note: SSD wear-leveling prevents guaranteed hardware erasure.",
+                        "Not secure erasure. Keep a backup of important files.",
                     );
                 }
-                ui.checkbox(
-                    &mut self.overwrite_on_lock,
-                    "Allow overwriting an existing .vlock file",
-                );
-            }
+
+                if ui
+                    .checkbox(&mut self.hidden_enabled, "Hidden Layer (Two Passwords)")
+                    .changed()
+                    && !self.hidden_enabled
+                {
+                    self.hidden_path = None;
+                    self.hidden_password.zeroize();
+                    self.hidden_confirm.zeroize();
+                }
+                if self.hidden_enabled {
+                    ui.label("Add a second item that opens with a different password.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Choose second file…").clicked()
+                            && let Some(path) = rfd::FileDialog::new().pick_file()
+                        {
+                            self.hidden_path = Some(path);
+                        }
+                        if ui.button("Choose second folder…").clicked()
+                            && let Some(path) = rfd::FileDialog::new().pick_folder()
+                        {
+                            self.hidden_path = Some(path);
+                        }
+                    });
+                    if let Some(path) = &self.hidden_path {
+                        ui.label(shorten_middle(&path.to_string_lossy(), 55));
+                    }
+                    private_text_edit(ui, &mut self.hidden_password, "Second password", true);
+                    private_text_edit(
+                        ui,
+                        &mut self.hidden_confirm,
+                        "Confirm second password",
+                        true,
+                    );
+                    if !self.hidden_confirm.is_empty()
+                        && self.hidden_confirm != self.hidden_password
+                    {
+                        ui.colored_label(p.danger, "Second passwords do not match");
+                    } else if !self.hidden_password.is_empty()
+                        && self.hidden_password == self.lock_password
+                    {
+                        ui.colored_label(p.danger, "Use different passwords for the two layers");
+                    }
+                }
+            });
         });
 
-        ui.add_space(6.0);
         let ready = !busy
-            && target_valid
+            && matches!(self.target_info, Some(TargetInfo::FileOrFolder(_)))
             && !self.lock_password.is_empty()
-            && self.lock_password == self.lock_confirm;
-        let btn_text = if is_dir {
-            "Lock Folder"
-        } else {
-            "Lock File"
-        };
-        let clicked = primary_button(ui, p, btn_text, ready);
-        if (clicked || submit_by_enter) && ready {
+            && self.lock_password == self.lock_confirm
+            && (!self.hidden_enabled
+                || (self.hidden_path.is_some()
+                    && !self.hidden_password.is_empty()
+                    && self.hidden_password == self.hidden_confirm
+                    && self.hidden_password != self.lock_password));
+        ui.add_space(8.0);
+        if primary_button(ui, p, "Lock", ready) {
             if self.delete_original_on_lock {
                 self.confirm_destructive_modal = Some(AppTab::Lock);
             } else {
@@ -1071,170 +1031,74 @@ impl VaultLockApp {
 
     fn render_unlock_panel(&mut self, ui: &mut egui::Ui, p: Palette, ctx: &egui::Context) {
         let busy = self.active_job.is_some();
-        let target_valid = matches!(self.target_info, Some(TargetInfo::Vault { .. }));
-        let mut submit_by_enter = false;
-
         card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Vault Password").size(13.0).strong().color(p.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let eye = if self.show_passwords { "Hide" } else { "Show" };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(eye).size(11.5).color(p.muted))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                        )
-                        .clicked()
+            ui.add_enabled_ui(!busy, |ui| {
+                private_text_edit(ui, &mut self.unlock_password, "Vault password", true);
+                ui.horizontal(|ui| {
+                    ui.label("Restore to:");
+                    let label = self.unlock_output_dir.as_ref().map_or_else(
+                        || "Next to vault".to_string(),
+                        |dir| shorten_middle(&dir.to_string_lossy(), 30),
+                    );
+                    ui.label(label);
+                    if ui.button("Choose folder…").clicked()
+                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
                     {
-                        self.show_passwords = !self.show_passwords;
+                        self.unlock_output_dir = Some(dir);
                     }
                 });
+                if ui
+                    .button(if self.show_unlock_options {
+                        "Hide options"
+                    } else {
+                        "More options"
+                    })
+                    .clicked()
+                {
+                    self.show_unlock_options = !self.show_unlock_options;
+                }
+                if self.show_unlock_options {
+                    ui.checkbox(
+                        &mut self.overwrite_on_unlock,
+                        "Overwrite existing destination",
+                    );
+                    ui.checkbox(
+                        &mut self.delete_vault_on_unlock,
+                        "Delete vault after unlocking",
+                    );
+                    if self.delete_vault_on_unlock {
+                        warning_box(ui, p, "Deleting the vault removes all layers.");
+                    }
+                }
             });
-
-            let resp = ui.add_enabled(
-                !busy,
-                egui::TextEdit::singleline(&mut self.unlock_password)
-                    .password(!self.show_passwords)
-                    .hint_text("Enter password to decrypt and extract")
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 8)),
-            );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                submit_by_enter = true;
-            }
-
-            if self.target_path.is_some() {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Extract to:").size(12.0).color(p.muted));
-                    let dir_display = self
-                        .unlock_output_dir
-                        .as_ref()
-                        .map(|d| shorten_middle(&d.to_string_lossy(), 42))
-                        .unwrap_or_else(|| "—".to_string());
-                    ui.label(RichText::new(dir_display).size(12.0).color(p.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                !busy,
-                                egui::Button::new(RichText::new("Choose…").size(11.5)),
-                            )
-                            .clicked()
-                            && let Some(picked) = rfd::FileDialog::new().pick_folder()
-                        {
-                            self.unlock_output_dir = Some(picked);
-                        }
-                    });
-                });
-            }
         });
 
+        let ready = !busy
+            && matches!(
+                self.target_info,
+                Some(TargetInfo::Vault { .. } | TargetInfo::OpaqueFile)
+            )
+            && !self.unlock_password.is_empty();
         ui.add_space(8.0);
-        card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let label = if self.show_unlock_options {
-                "Options  ▾"
-            } else {
-                "Options  ▸"
-            };
+        ui.horizontal(|ui| {
+            if ui.add_enabled(ready, egui::Button::new("Unlock")).clicked() {
+                if self.delete_vault_on_unlock {
+                    self.confirm_destructive_modal = Some(AppTab::Unlock);
+                } else {
+                    self.start_unlock(ctx);
+                }
+            }
             if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(12.5).strong().color(p.text))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE),
-                )
+                .add_enabled(ready, egui::Button::new("Verify & List"))
                 .clicked()
             {
-                self.show_unlock_options = !self.show_unlock_options;
-            }
-
-            if self.show_unlock_options {
-                ui.add_space(4.0);
-                ui.checkbox(
-                    &mut self.delete_vault_on_unlock,
-                    "Delete .vlock file after verified extraction",
-                );
-                if self.delete_vault_on_unlock {
-                    warning_box(
-                        ui,
-                        p,
-                        "The encrypted .vlock copy will be permanently deleted once all files are verified and extracted.",
-                    );
-                }
-                ui.checkbox(
-                    &mut self.overwrite_on_unlock,
-                    "Allow overwriting existing files at destination",
-                );
+                self.start_inspect(ctx);
             }
         });
-
-        ui.add_space(10.0);
-        let ready = !busy && target_valid && !self.unlock_password.is_empty();
-        let clicked = primary_button(ui, p, "Unlock Vault", ready);
-        if (clicked || submit_by_enter) && ready {
-            if self.delete_vault_on_unlock {
-                self.confirm_destructive_modal = Some(AppTab::Unlock);
-            } else {
-                self.start_unlock(ctx);
-            }
-        }
-        ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new("Full stream is authenticated before anything is moved into place.")
-                    .size(11.5)
-                    .color(p.muted),
-            );
-        });
+        self.render_inspection(ui, p);
     }
 
-    fn render_inspect_panel(&mut self, ui: &mut egui::Ui, p: Palette, ctx: &egui::Context) {
-        let busy = self.active_job.is_some();
-        let target_valid = matches!(self.target_info, Some(TargetInfo::Vault { .. }));
-        let mut submit_by_enter = false;
-
-        card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Vault Password").size(13.0).strong().color(p.text));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let eye = if self.show_passwords { "Hide" } else { "Show" };
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new(eye).size(11.5).color(p.muted))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE),
-                        )
-                        .clicked()
-                    {
-                        self.show_passwords = !self.show_passwords;
-                    }
-                });
-            });
-
-            let resp = ui.add_enabled(
-                !busy,
-                egui::TextEdit::singleline(&mut self.inspect_password)
-                    .password(!self.show_passwords)
-                    .hint_text("Checks full integrity and lists contents (no files extracted)")
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 8)),
-            );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                submit_by_enter = true;
-            }
-        });
-
-        ui.add_space(8.0);
-        let ready = !busy && target_valid && !self.inspect_password.is_empty();
-        let clicked = primary_button(ui, p, "Verify & List Contents", ready);
-        if (clicked || submit_by_enter) && ready {
-            self.start_inspect(ctx);
-        }
-
+    fn render_inspection(&mut self, ui: &mut egui::Ui, p: Palette) {
         if let Some(insp) = &self.inspection {
             ui.add_space(8.0);
             card_frame(p).show(ui, |ui| {
@@ -1247,58 +1111,51 @@ impl VaultLockApp {
                             .color(p.text),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.inspect_filter)
-                                .hint_text("Filter…")
-                                .desired_width(140.0),
-                        );
+                        private_text_edit(ui, &mut self.inspect_filter, "Filter…", false);
                     });
                 });
                 ui.add_space(4.0);
                 let needle = self.inspect_filter.trim().to_ascii_lowercase();
-                ScrollArea::vertical()
-                    .max_height(190.0)
-                    .show(ui, |ui| {
-                        let mut shown = 0usize;
-                        for entry in &insp.entries {
-                            if !needle.is_empty()
-                                && !entry.path.to_ascii_lowercase().contains(&needle)
-                            {
-                                continue;
-                            }
-                            shown += 1;
-                            ui.horizontal(|ui| {
-                                let kind_tag = if entry.is_dir { "DIR" } else { "FILE" };
-                                let tag_color = if entry.is_dir { p.accent } else { p.muted };
-                                ui.label(
-                                    RichText::new(kind_tag)
-                                        .font(FontId::monospace(10.5))
-                                        .color(tag_color),
-                                );
-                                ui.label(
-                                    RichText::new(&entry.path)
-                                        .font(FontId::monospace(11.5))
-                                        .color(p.text),
-                                );
-                                if !entry.is_dir {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(human_bytes(entry.size))
-                                                .size(11.0)
-                                                .color(p.muted),
-                                        );
-                                    });
-                                }
-                            });
+                ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                    let mut shown = 0usize;
+                    for entry in &insp.entries {
+                        if !needle.is_empty() && !entry.path.to_ascii_lowercase().contains(&needle)
+                        {
+                            continue;
                         }
-                        if shown == 0 {
+                        shown += 1;
+                        ui.horizontal(|ui| {
+                            let kind_tag = if entry.is_dir { "DIR" } else { "FILE" };
+                            let tag_color = if entry.is_dir { p.accent } else { p.muted };
                             ui.label(
-                                RichText::new("No entries match filter.")
-                                    .size(12.0)
-                                    .color(p.muted),
+                                RichText::new(kind_tag)
+                                    .font(FontId::monospace(10.5))
+                                    .color(tag_color),
                             );
-                        }
-                    });
+                            ui.label(
+                                RichText::new(&entry.path)
+                                    .font(FontId::monospace(11.5))
+                                    .color(p.text),
+                            );
+                            if !entry.is_dir {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(human_bytes(entry.size))
+                                            .size(11.0)
+                                            .color(p.muted),
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    if shown == 0 {
+                        ui.label(
+                            RichText::new("No entries match filter.")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                    }
+                });
             });
         }
     }
@@ -1411,9 +1268,7 @@ impl VaultLockApp {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(title).size(13.5).strong().color(p.success),
-                                );
+                                ui.label(RichText::new(title).size(13.5).strong().color(p.success));
                                 ui.label(RichText::new(details).size(11.5).color(p.text));
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1482,7 +1337,7 @@ impl VaultLockApp {
         }
 
         if let Some(vpath) = verify_vault {
-            self.tab = AppTab::Inspect;
+            self.tab = AppTab::Unlock;
             self.set_target(vpath, false);
         } else if dismiss {
             self.banner = None;
@@ -1499,12 +1354,12 @@ impl VaultLockApp {
         let (title, body, confirm_label) = match action {
             AppTab::Lock => (
                 "Delete original after locking?",
-                "After the .vlock file is written and flushed to disk, your original unencrypted file or folder will be permanently deleted (skipping the Recycle Bin).\n\nMake sure you remember your password — there is no recovery.",
+                "After the vault is saved, the selected originals will be deleted without going to the Recycle Bin. This is not secure erasure. Verify the vault and keep a backup before deleting anything important.",
                 "Lock & Delete Original",
             ),
             _ => (
                 "Delete vault after unlocking?",
-                "After every chunk is verified and extracted safely, the .vlock vault file will be permanently deleted (skipping the Recycle Bin).",
+                "The entire vault, including any other layer, will be deleted without going to the Recycle Bin after this layer is restored.",
                 "Unlock & Delete Vault",
             ),
         };
@@ -1544,7 +1399,6 @@ impl VaultLockApp {
             match action {
                 AppTab::Lock => self.start_lock(ctx),
                 AppTab::Unlock => self.start_unlock(ctx),
-                AppTab::Inspect => {}
             }
         }
     }
@@ -1562,6 +1416,7 @@ impl eframe::App for VaultLockApp {
         self.apply_theme(&ctx);
         self.poll_background(&ctx);
         let hovering = self.handle_drops(&ctx);
+        self.clear_when_idle(&ctx);
         let p = self.palette();
 
         egui::Panel::bottom("vaultlock_footer")
@@ -1574,9 +1429,11 @@ impl eframe::App for VaultLockApp {
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(
-                        RichText::new("No passwords stored  ·  Open .vlock v1 format  ·  Drag & drop anywhere")
-                            .size(11.0)
-                            .color(p.muted),
+                        RichText::new(
+                            "Local files only  ·  Clears on-screen details after 3 minutes idle",
+                        )
+                        .size(11.0)
+                        .color(p.muted),
                     );
                 });
             });
@@ -1602,7 +1459,6 @@ impl eframe::App for VaultLockApp {
                         match self.tab {
                             AppTab::Lock => self.render_lock_panel(ui, p, &ctx),
                             AppTab::Unlock => self.render_unlock_panel(ui, p, &ctx),
-                            AppTab::Inspect => self.render_inspect_panel(ui, p, &ctx),
                         }
 
                         self.render_active_job(ui, p);
@@ -1612,6 +1468,16 @@ impl eframe::App for VaultLockApp {
 
         self.render_confirm_modal(&ctx, p);
     }
+}
+
+fn private_text_edit(ui: &mut egui::Ui, value: &mut String, hint: &str, password: bool) {
+    let mut edit = egui::TextEdit::singleline(value)
+        .hint_text(hint)
+        .password(password)
+        .desired_width(if password { f32::INFINITY } else { 140.0 })
+        .show(ui);
+    edit.state.clear_undoer();
+    egui::TextEdit::store_state(ui.ctx(), edit.response.id, edit.state);
 }
 
 fn card_frame(p: Palette) -> Frame {
@@ -1624,7 +1490,14 @@ fn card_frame(p: Palette) -> Frame {
 
 fn primary_button(ui: &mut egui::Ui, p: Palette, label: &str, enabled: bool) -> bool {
     let desired = Vec2::new(ui.available_width(), 38.0);
-    let (rect, response) = ui.allocate_exact_size(desired, if enabled { Sense::click() } else { Sense::hover() });
+    let (rect, response) = ui.allocate_exact_size(
+        desired,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let fill = if !enabled {
         p.card_hover
     } else if response.is_pointer_button_down_on() {
@@ -1637,7 +1510,12 @@ fn primary_button(ui: &mut egui::Ui, p: Palette, label: &str, enabled: bool) -> 
     let text_color = if enabled { p.accent_text } else { p.muted };
     ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
     let galley = egui::WidgetText::from(RichText::new(label).size(14.0).strong().color(text_color))
-        .into_galley(ui, Some(egui::TextWrapMode::Extend), rect.width(), egui::TextStyle::Button);
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            rect.width(),
+            egui::TextStyle::Button,
+        );
     let text_pos = rect.center() - galley.size() * 0.5;
     ui.painter().galley(text_pos, galley, text_color);
     if enabled && response.hovered() {
@@ -1709,7 +1587,8 @@ fn draw_target_icon(ui: &mut egui::Ui, kind: TargetIcon, p: Palette, size: f32) 
         }
         TargetIcon::Folder => {
             let body = egui::Rect::from_center_size(c + Vec2::new(0.0, 2.0), Vec2::new(18.0, 12.0));
-            let tab = egui::Rect::from_min_size(body.min + Vec2::new(0.0, -3.5), Vec2::new(8.0, 5.0));
+            let tab =
+                egui::Rect::from_min_size(body.min + Vec2::new(0.0, -3.5), Vec2::new(8.0, 5.0));
             painter.rect_filled(tab, CornerRadius::same(2), p.accent);
             painter.rect_filled(body, CornerRadius::same(2), p.accent);
         }
@@ -1789,7 +1668,8 @@ pub fn build_app_icon() -> egui::IconData {
             // Rounded emerald square badge
             let dx = (fx - 16.0).abs() - 8.5;
             let dy = (fy - 16.0).abs() - 8.5;
-            let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - 6.0;
+            let dist =
+                (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - 6.0;
             let mut alpha = (0.5 - dist).clamp(0.0, 1.0);
             if alpha <= 0.0 {
                 continue;
@@ -1829,5 +1709,44 @@ pub fn build_app_icon() -> egui::IconData {
         rgba,
         width: w as u32,
         height: h as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_clear_clears_secrets_and_selections_after_input_stops() {
+        let ctx = egui::Context::default();
+        let mut app = VaultLockApp::new(None);
+        app.target_path = Some(PathBuf::from("selected.dat"));
+        app.hidden_path = Some(PathBuf::from("second.txt"));
+        app.unlock_password = "test password".into();
+        app.hidden_password = "other test password".into();
+        app.banner = Some(ResultBanner::Error("test result".into()));
+        let inactive_for = Duration::from_secs(181);
+        app.last_activity = Instant::now() - inactive_for;
+
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::pos2(4.0, 8.0))],
+                ..Default::default()
+            },
+            |_| app.clear_when_idle(&ctx),
+        )
+        .textures_delta
+        .clear();
+        assert_eq!(app.unlock_password, "test password");
+
+        app.last_activity = Instant::now() - inactive_for;
+        ctx.run_ui(egui::RawInput::default(), |_| app.clear_when_idle(&ctx))
+            .textures_delta
+            .clear();
+        assert!(app.unlock_password.is_empty());
+        assert!(app.hidden_password.is_empty());
+        assert!(app.target_path.is_none());
+        assert!(app.hidden_path.is_none());
+        assert!(app.banner.is_none());
     }
 }

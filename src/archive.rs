@@ -55,10 +55,14 @@ fn is_windows_reserved_name(name: &str) -> bool {
 /// Strictly validates a single path component for safe extraction on Windows and Unix.
 pub fn validate_single_component(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." {
-        return Err(VaultError::UnsafePath(format!("invalid component '{name}'")));
+        return Err(VaultError::UnsafePath(format!(
+            "invalid component '{name}'"
+        )));
     }
     if name.len() > MAX_FILENAME_BYTES {
-        return Err(VaultError::UnsafePath("filename exceeds maximum length".to_string()));
+        return Err(VaultError::UnsafePath(
+            "filename exceeds maximum length".to_string(),
+        ));
     }
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(VaultError::UnsafePath(format!(
@@ -179,6 +183,51 @@ pub fn pack_folder<W: Write>(
     writer: W,
     cancel: Option<&AtomicBool>,
 ) -> Result<(String, u64, u64)> {
+    let mut counts = FolderCounts::default();
+    let root_name = write_folder(folder, writer, cancel, &mut counts)?;
+    Ok((root_name, counts.files, counts.dirs))
+}
+
+pub(crate) fn folder_stream_len(folder: &Path, cancel: Option<&AtomicBool>) -> Result<u64> {
+    #[derive(Default)]
+    struct SizeCounter(u64);
+    impl Write for SizeCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| std::io::Error::other("archive size overflow"))?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = SizeCounter::default();
+    let mut counts = FolderCounts {
+        padded_file_bytes: Some(0),
+        ..Default::default()
+    };
+    write_folder(folder, &mut counter, cancel, &mut counts)?;
+    counter
+        .0
+        .checked_add(counts.padded_file_bytes.unwrap_or_default())
+        .ok_or_else(|| VaultError::CorruptPayload("archive size overflow".into()))
+}
+
+#[derive(Default)]
+struct FolderCounts {
+    files: u64,
+    dirs: u64,
+    padded_file_bytes: Option<u64>,
+}
+
+fn write_folder<W: Write>(
+    folder: &Path,
+    writer: W,
+    cancel: Option<&AtomicBool>,
+    counts: &mut FolderCounts,
+) -> Result<String> {
     let root_meta = fs::symlink_metadata(folder)?;
     if is_symlink_or_reparse(&root_meta) {
         return Err(VaultError::SymlinkNotSupported(folder.to_path_buf()));
@@ -190,9 +239,7 @@ pub fn pack_folder<W: Write>(
     let root_name = folder
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            VaultError::UnsafePath("folder name must be valid UTF-8".to_string())
-        })?
+        .ok_or_else(|| VaultError::UnsafePath("folder name must be valid UTF-8".to_string()))?
         .to_string();
     validate_single_component(&root_name)?;
 
@@ -200,21 +247,10 @@ pub fn pack_folder<W: Write>(
     builder.mode(HeaderMode::Deterministic);
     builder.follow_symlinks(false);
 
-    let mut file_count = 0u64;
-    let mut dir_count = 0u64;
-
-    pack_dir_recursive(
-        &mut builder,
-        folder,
-        &root_name,
-        0,
-        cancel,
-        &mut file_count,
-        &mut dir_count,
-    )?;
+    pack_dir_recursive(&mut builder, folder, &root_name, 0, cancel, counts)?;
 
     builder.finish().map_err(io_err_to_vault)?;
-    Ok((root_name, file_count, dir_count))
+    Ok(root_name)
 }
 
 fn pack_dir_recursive<W: Write>(
@@ -223,10 +259,9 @@ fn pack_dir_recursive<W: Write>(
     archive_rel: &str,
     depth: usize,
     cancel: Option<&AtomicBool>,
-    file_count: &mut u64,
-    dir_count: &mut u64,
+    counts: &mut FolderCounts,
 ) -> Result<()> {
-    if depth >= MAX_ARCHIVE_DEPTH {
+    if depth + 1 > MAX_ARCHIVE_DEPTH {
         return Err(VaultError::UnsafePath(format!(
             "folder exceeds maximum depth ({MAX_ARCHIVE_DEPTH})"
         )));
@@ -255,7 +290,7 @@ fn pack_dir_recursive<W: Write>(
     builder
         .append_data(&mut dir_hdr, &dir_entry_path, std::io::empty())
         .map_err(io_err_to_vault)?;
-    *dir_count += 1;
+    counts.dirs += 1;
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     for entry in fs::read_dir(disk_path)? {
@@ -283,17 +318,9 @@ fn pack_dir_recursive<W: Write>(
         }
         let child_rel = format!("{archive_rel}/{child_name}");
         if child_meta.is_dir() {
-            pack_dir_recursive(
-                builder,
-                &child_path,
-                &child_rel,
-                depth + 1,
-                cancel,
-                file_count,
-                dir_count,
-            )?;
+            pack_dir_recursive(builder, &child_path, &child_rel, depth + 1, cancel, counts)?;
         } else if child_meta.is_file() {
-            let mut file = File::open(&child_path)?;
+            validate_archive_path(Path::new(&child_rel))?;
             let mut file_hdr = Header::new_gnu();
             file_hdr.set_entry_type(EntryType::Regular);
             file_hdr.set_size(child_meta.len());
@@ -302,10 +329,22 @@ fn pack_dir_recursive<W: Write>(
                 file_hdr.set_mtime(system_time_to_unix_secs(mtime));
             }
             file_hdr.set_cksum();
-            builder
-                .append_data(&mut file_hdr, &child_rel, &mut file)
-                .map_err(io_err_to_vault)?;
-            *file_count += 1;
+            if let Some(bytes) = &mut counts.padded_file_bytes {
+                // Let tar emit the normal headers, including any GNU long-name entries.
+                builder
+                    .append_data(&mut file_hdr, &child_rel, std::io::empty())
+                    .map_err(io_err_to_vault)?;
+                *bytes = child_meta
+                    .len()
+                    .checked_next_multiple_of(512)
+                    .and_then(|len| bytes.checked_add(len))
+                    .ok_or_else(|| VaultError::CorruptPayload("archive size overflow".into()))?;
+            } else {
+                builder
+                    .append_data(&mut file_hdr, &child_rel, File::open(&child_path)?)
+                    .map_err(io_err_to_vault)?;
+            }
+            counts.files += 1;
         } else {
             return Err(VaultError::UnsupportedInputType(child_path));
         }
@@ -400,8 +439,9 @@ pub fn extract_folder<R: Read>(
         }
     }
 
-    let root = root_name
-        .ok_or_else(|| VaultError::CorruptPayload("folder archive contains no entries".to_string()))?;
+    let root = root_name.ok_or_else(|| {
+        VaultError::CorruptPayload("folder archive contains no entries".to_string())
+    })?;
 
     // Double-check that root path exists and isn't a symlink.
     let root_path = staging_dir.join(&root);
@@ -416,7 +456,10 @@ pub fn extract_folder<R: Read>(
 }
 
 /// Lists and validates entries in a folder tar archive without writing anything to disk.
-pub fn list_folder<R: Read>(reader: R, cancel: Option<&AtomicBool>) -> Result<(String, Vec<VaultEntry>, u64)> {
+pub fn list_folder<R: Read>(
+    reader: R,
+    cancel: Option<&AtomicBool>,
+) -> Result<(String, Vec<VaultEntry>, u64)> {
     let mut archive = Archive::new(reader);
     let mut root_name: Option<String> = None;
     let mut list = Vec::new();
@@ -471,8 +514,9 @@ pub fn list_folder<R: Read>(reader: R, cancel: Option<&AtomicBool>) -> Result<(S
         });
     }
 
-    let root = root_name
-        .ok_or_else(|| VaultError::CorruptPayload("folder archive contains no entries".to_string()))?;
+    let root = root_name.ok_or_else(|| {
+        VaultError::CorruptPayload("folder archive contains no entries".to_string())
+    })?;
     Ok((root, list, total_bytes))
 }
 

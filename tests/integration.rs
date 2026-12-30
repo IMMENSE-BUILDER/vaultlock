@@ -9,8 +9,8 @@ use vaultlock::format::{
     HEADER_LEN, KdfParams, MIN_CHUNK_SIZE, MIN_M_COST_KIB, PayloadKind, VaultHeader,
 };
 use vaultlock::{
-    LockOptions, UnlockOptions, VaultError, inspect_header, inspect_vault, lock_path,
-    password_strength, unlock_path,
+    LockOptions, UnlockOptions, VaultError, VaultFormat, inspect_header, inspect_vault,
+    lock_dual_path, lock_path, password_strength, unlock_path,
 };
 
 fn fast_kdf() -> KdfParams {
@@ -60,7 +60,8 @@ fn single_file_roundtrip_and_hidden_filename() {
 
     // Save with an opaque outer name to verify inner filename restoration & privacy.
     let vault = tmp.path().join("opaque.vlock");
-    let mut lock_opts = LockOptions::new(src.clone(), fast_kdf());
+    let mut lock_opts =
+        LockOptions::new(src.clone(), fast_kdf()).with_format(VaultFormat::LegacyV1);
     lock_opts.output = Some(vault.clone());
     lock_opts.chunk_size = MIN_CHUNK_SIZE;
     let lock_rep = lock_path(&lock_opts, "correct horse battery staple", None, |_| {}).unwrap();
@@ -90,7 +91,8 @@ fn single_file_roundtrip_and_hidden_filename() {
     fs::create_dir_all(&out_dir).unwrap();
     let mut unlock_opts = UnlockOptions::new(vault.clone());
     unlock_opts.output_dir = Some(out_dir.clone());
-    let unlock_rep = unlock_path(&unlock_opts, "correct horse battery staple", None, |_| {}).unwrap();
+    let unlock_rep =
+        unlock_path(&unlock_opts, "correct horse battery staple", None, |_| {}).unwrap();
     let restored = out_dir.join("super_secret_tax_2026.txt");
     assert_eq!(unlock_rep.output_path, Some(restored.clone()));
     assert_eq!(fs::read(&restored).unwrap(), payload);
@@ -157,8 +159,16 @@ fn folder_roundtrip_nested_empty_unicode_and_long_names() {
     let unicode_name = "秘密-vault-2026.txt";
     let long_name = format!("{}.txt", "a".repeat(120));
     fs::write(src_dir.join("root.txt"), b"hello root").unwrap();
-    fs::write(src_dir.join("nested").join(unicode_name), "日本語とEnglish".as_bytes()).unwrap();
-    fs::write(src_dir.join("nested/deeper").join(&long_name), b"long file body").unwrap();
+    fs::write(
+        src_dir.join("nested").join(unicode_name),
+        "日本語とEnglish".as_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("nested/deeper").join(&long_name),
+        b"long file body",
+    )
+    .unwrap();
 
     let vault = tmp.path().join("hidden.vlock");
     let mut lock_opts = LockOptions::new(src_dir.clone(), fast_kdf());
@@ -171,13 +181,23 @@ fn folder_roundtrip_nested_empty_unicode_and_long_names() {
 
     // Ensure secret folder/file names do not leak in ciphertext.
     let raw = fs::read(&vault).unwrap();
+    assert!(!raw.starts_with(b"VLCK"));
     assert!(!raw.windows(14).any(|w| w == b"MySecretFolder"));
     assert!(!raw.windows(10).any(|w| w == b"hello root"));
 
     let insp = inspect_vault(&vault, "folder-pw-123!", None, |_| {}).unwrap();
+    assert_eq!(insp.header.version, 2);
     assert_eq!(insp.original_name, "MySecretFolder");
-    assert!(insp.entries.iter().any(|e| e.path.ends_with("empty_sub") && e.is_dir));
-    assert!(insp.entries.iter().any(|e| e.path.ends_with(unicode_name) && !e.is_dir));
+    assert!(
+        insp.entries
+            .iter()
+            .any(|e| e.path.ends_with("empty_sub") && e.is_dir)
+    );
+    assert!(
+        insp.entries
+            .iter()
+            .any(|e| e.path.ends_with(unicode_name) && !e.is_dir)
+    );
 
     let out_dir = tmp.path().join("restored");
     fs::create_dir_all(&out_dir).unwrap();
@@ -225,7 +245,7 @@ fn wrong_password_tampering_truncation_trailing_and_reorder_fail() {
     let data = vec![42u8; MIN_CHUNK_SIZE as usize * 2 + 500];
     fs::write(&src, &data).unwrap();
 
-    let mut lock_opts = LockOptions::new(src, fast_kdf());
+    let mut lock_opts = LockOptions::new(src, fast_kdf()).with_format(VaultFormat::LegacyV1);
     lock_opts.chunk_size = MIN_CHUNK_SIZE;
     let vault = lock_path(&lock_opts, "right-password", None, |_| {})
         .unwrap()
@@ -289,9 +309,14 @@ fn wrong_password_tampering_truncation_trailing_and_reorder_fail() {
     assert!(matches!(err, VaultError::TrailingData));
 
     // 7. Chunk reorder (swap chunk 0 and chunk 1)
-    let c0_len = u32::from_be_bytes(orig_bytes[HEADER_LEN + 1..HEADER_LEN + 5].try_into().unwrap()) as usize;
+    let c0_len = u32::from_be_bytes(
+        orig_bytes[HEADER_LEN + 1..HEADER_LEN + 5]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     let c0_end = HEADER_LEN + 5 + c0_len;
-    let c1_len = u32::from_be_bytes(orig_bytes[c0_end + 1..c0_end + 5].try_into().unwrap()) as usize;
+    let c1_len =
+        u32::from_be_bytes(orig_bytes[c0_end + 1..c0_end + 5].try_into().unwrap()) as usize;
     let c1_end = c0_end + 5 + c1_len;
     let mut swapped = Vec::with_capacity(orig_bytes.len());
     swapped.extend_from_slice(&orig_bytes[..HEADER_LEN]);
@@ -310,7 +335,7 @@ fn overwrite_guard_and_delete_original() {
     let src = tmp.path().join("note.txt");
     fs::write(&src, b"keep safe").unwrap();
 
-    let lock_opts = LockOptions::new(src.clone(), fast_kdf());
+    let lock_opts = LockOptions::new(src.clone(), fast_kdf()).with_format(VaultFormat::LegacyV1);
     let vault = lock_path(&lock_opts, "pw", None, |_| {})
         .unwrap()
         .output_path
@@ -321,7 +346,7 @@ fn overwrite_guard_and_delete_original() {
     assert!(matches!(err, VaultError::AlreadyExists(_)));
 
     // Explicitly allowing overwrite and delete_original works cleanly.
-    let mut lock_del = LockOptions::new(src.clone(), fast_kdf());
+    let mut lock_del = LockOptions::new(src.clone(), fast_kdf()).with_format(VaultFormat::LegacyV1);
     lock_del.overwrite = true;
     lock_del.delete_original = true;
     let rep = lock_path(&lock_del, "pw", None, |_| {}).unwrap();
@@ -345,6 +370,7 @@ fn overwrite_guard_and_delete_original() {
     assert!(rep.original_deleted);
     assert!(!vault.exists());
     assert_eq!(fs::read(&src).unwrap(), b"keep safe");
+    assert!(!has_leftover_temp(tmp.path()));
 }
 
 #[test]
@@ -382,7 +408,10 @@ fn header_validation_rejects_malformed_parameters() {
 
     let mut bad = encoded;
     bad[0] = b'X';
-    assert!(matches!(VaultHeader::decode(&bad), Err(VaultError::InvalidMagic)));
+    assert!(matches!(
+        VaultHeader::decode(&bad),
+        Err(VaultError::InvalidMagic)
+    ));
 
     let mut bad = encoded;
     bad[4..6].copy_from_slice(&99u16.to_be_bytes());
@@ -393,15 +422,24 @@ fn header_validation_rejects_malformed_parameters() {
 
     let mut bad = encoded;
     bad[7] = 1; // reserved flag byte
-    assert!(matches!(VaultHeader::decode(&bad), Err(VaultError::InvalidHeader(_))));
+    assert!(matches!(
+        VaultHeader::decode(&bad),
+        Err(VaultError::InvalidHeader(_))
+    ));
 
     let mut bad = encoded;
     bad[8..12].copy_from_slice(&u32::MAX.to_be_bytes()); // OOM DoS attempt
-    assert!(matches!(VaultHeader::decode(&bad), Err(VaultError::InvalidHeader(_))));
+    assert!(matches!(
+        VaultHeader::decode(&bad),
+        Err(VaultError::InvalidHeader(_))
+    ));
 
     let mut bad = encoded;
     bad[77] = 0xAA; // non-zero padding
-    assert!(matches!(VaultHeader::decode(&bad), Err(VaultError::InvalidHeader(_))));
+    assert!(matches!(
+        VaultHeader::decode(&bad),
+        Err(VaultError::InvalidHeader(_))
+    ));
 }
 
 #[test]
@@ -429,7 +467,12 @@ fn path_validation_blocks_traversal_and_windows_hazards() {
         );
     }
 
-    for bad_path in ["../escape.txt", "/abs/path.txt", "root/../evil.txt", "C:/win/x"] {
+    for bad_path in [
+        "../escape.txt",
+        "/abs/path.txt",
+        "root/../evil.txt",
+        "C:/win/x",
+    ] {
         assert!(
             validate_archive_path(Path::new(bad_path)).is_err(),
             "expected '{bad_path}' to be rejected"
@@ -452,7 +495,8 @@ fn archive_extractor_rejects_symlinks_and_escapes() {
         h.set_size(0);
         h.set_link_name("C:/Windows/System32").unwrap();
         h.set_cksum();
-        b.append_data(&mut h, "root/evil_link", std::io::empty()).unwrap();
+        b.append_data(&mut h, "root/evil_link", std::io::empty())
+            .unwrap();
         b.finish().unwrap();
     }
     let err = extract_folder(tar_bytes.as_slice(), tmp.path(), None).unwrap_err();
@@ -524,4 +568,158 @@ fn corrupt_inner_filename_rejected_on_single_file() {
     let err = unlock_path(&opts, "pw", None, |_| {}).unwrap_err();
     assert!(matches!(err, VaultError::UnsafePath(_)));
     assert!(!has_leftover_temp(&out_dir));
+}
+
+#[test]
+fn opaque_file_roundtrip_uses_random_filename_and_private_header() {
+    let tmp = TestDir::new("opaque");
+    let name = "personal-notes.txt";
+    let src = tmp.path().join(name);
+    fs::write(&src, b"test contents").unwrap();
+
+    let mut opts = LockOptions::new(src, fast_kdf());
+    let vault_dir = tmp.path().join("vaults");
+    opts.vault_dir = Some(vault_dir.clone());
+    let vault = lock_path(&opts, "file password", None, |_| {})
+        .unwrap()
+        .output_path
+        .unwrap();
+
+    let outer_name = vault.file_stem().unwrap().to_str().unwrap();
+    assert_eq!(vault.parent(), Some(vault_dir.as_path()));
+    assert_eq!(vault.extension().unwrap(), "dat");
+    assert_eq!(outer_name.len(), 12);
+    assert!(outer_name.bytes().all(|c| c.is_ascii_hexdigit()));
+    let raw = fs::read(&vault).unwrap();
+    assert!(!raw.starts_with(b"VLCK"));
+    assert!(!raw.windows(name.len()).any(|part| part == name.as_bytes()));
+    assert!(matches!(
+        inspect_header(&vault),
+        Err(VaultError::OpaqueHeader)
+    ));
+
+    let inspection = inspect_vault(&vault, "file password", None, |_| {}).unwrap();
+    assert_eq!(inspection.header.version, 2);
+    assert_eq!(inspection.original_name, name);
+    assert_eq!(inspection.total_plaintext_bytes, 13);
+    let result = unlock_path(&UnlockOptions::new(vault), "file password", None, |_| {}).unwrap();
+    assert_eq!(
+        fs::read(result.output_path.unwrap()).unwrap(),
+        b"test contents"
+    );
+}
+
+#[test]
+fn opaque_dual_layers_open_independently_and_authenticate_the_selected_layer() {
+    let tmp = TestDir::new("layers");
+    let decoy = tmp.path().join("decoy.txt");
+    fs::write(&decoy, b"decoy").unwrap();
+    let hidden = tmp.path().join("private");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("memo.txt"), b"hidden").unwrap();
+    let opts = LockOptions::new(decoy, fast_kdf());
+    assert!(matches!(
+        lock_dual_path(&opts, "same", &hidden, "same", None, |_| {}),
+        Err(VaultError::InvalidHeader(_))
+    ));
+    let path = lock_dual_path(
+        &opts,
+        "decoy password",
+        &hidden,
+        "private password",
+        None,
+        |_| {},
+    )
+    .unwrap()
+    .output_path
+    .unwrap();
+
+    let mut unlock = UnlockOptions::new(path.clone());
+    let decoy_out = tmp.path().join("decoy-out");
+    unlock.output_dir = Some(decoy_out.clone());
+    unlock_path(&unlock, "decoy password", None, |_| {}).unwrap();
+    assert_eq!(fs::read(decoy_out.join("decoy.txt")).unwrap(), b"decoy");
+    assert_eq!(fs::read_dir(&decoy_out).unwrap().count(), 1);
+
+    let hidden_out = tmp.path().join("hidden-out");
+    unlock.output_dir = Some(hidden_out.clone());
+    unlock_path(&unlock, "private password", None, |_| {}).unwrap();
+    assert_eq!(
+        fs::read(hidden_out.join("private/memo.txt")).unwrap(),
+        b"hidden"
+    );
+    assert_eq!(fs::read_dir(&hidden_out).unwrap().count(), 1);
+    assert!(matches!(
+        inspect_vault(&path, "wrong password", None, |_| {}),
+        Err(VaultError::AuthenticationFailed)
+    ));
+
+    let mut raw = fs::read(&path).unwrap();
+    *raw.last_mut().unwrap() ^= 0x01;
+    fs::write(&path, raw).unwrap();
+    assert!(matches!(
+        inspect_vault(&path, "private password", None, |_| {}),
+        Err(VaultError::AuthenticationFailed)
+    ));
+}
+
+#[test]
+fn archive_depth_limit_matches_between_packing_listing_and_extraction() {
+    let tmp = TestDir::new("depth");
+    let root = tmp.path().join("root");
+    let mut deepest = root.clone();
+    for _ in 0..62 {
+        deepest.push("d");
+    }
+    fs::create_dir_all(&deepest).unwrap();
+    fs::write(deepest.join("a"), b"made it").unwrap();
+    let opts = LockOptions::new(root.clone(), fast_kdf()).with_format(VaultFormat::LegacyV1);
+    let vault = lock_path(&opts, "pw", None, |_| {})
+        .unwrap()
+        .output_path
+        .unwrap();
+    inspect_vault(&vault, "pw", None, |_| {}).unwrap();
+    let mut unlock = UnlockOptions::new(vault);
+    unlock.output_dir = Some(tmp.path().join("out"));
+    let restored = unlock_path(&unlock, "pw", None, |_| {})
+        .unwrap()
+        .output_path
+        .unwrap();
+    assert_eq!(
+        fs::read(
+            restored
+                .join(deepest.strip_prefix(&root).unwrap())
+                .join("a")
+        )
+        .unwrap(),
+        b"made it"
+    );
+
+    let one_deeper = deepest.join("d");
+    fs::create_dir(&one_deeper).unwrap();
+    fs::write(one_deeper.join("a"), b"too deep").unwrap();
+    let mut opts = opts;
+    opts.output = Some(tmp.path().join("too-deep.vlock"));
+    assert!(matches!(
+        lock_path(&opts, "pw", None, |_| {}),
+        Err(VaultError::UnsafePath(_))
+    ));
+    assert!(!opts.output.as_ref().unwrap().exists());
+    assert!(!has_leftover_temp(tmp.path()));
+}
+
+#[test]
+fn failed_directory_commit_restores_previous_destination() {
+    let tmp = TestDir::new("rollback");
+    let dest = tmp.path().join("dest");
+    fs::write(&dest, b"previous contents").unwrap();
+    let staging = vaultlock::safety::TempDirGuard::create_in(tmp.path()).unwrap();
+    assert!(
+        staging
+            .commit_entry(&staging.path().join("missing"), &dest, true)
+            .is_err()
+    );
+    assert_eq!(fs::read(dest).unwrap(), b"previous contents");
+    drop(staging);
+    assert!(!has_leftover_temp(tmp.path()));
 }

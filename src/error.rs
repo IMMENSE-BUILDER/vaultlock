@@ -10,7 +10,12 @@ pub enum VaultError {
     #[error("Not a valid VaultLock (.vlock) file: invalid file signature.")]
     InvalidMagic,
 
-    #[error("Unsupported vault format version: {0} (this build supports version {ver}).", ver = crate::format::FORMAT_VERSION)]
+    #[error(
+        "No public vault header. If this is an opaque v2 container, use verify or list with a password."
+    )]
+    OpaqueHeader,
+
+    #[error("Unsupported vault format version: {0} (this build supports versions 1 and 2).")]
     UnsupportedVersion(u16),
 
     #[error("Vault header is corrupted or contains invalid parameters: {0}")]

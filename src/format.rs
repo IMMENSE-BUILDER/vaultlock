@@ -3,7 +3,7 @@ use std::io::Read;
 
 /// Magic header bytes identifying a VaultLock container file.
 pub const MAGIC: [u8; 4] = *b"VLCK";
-/// Current container format version.
+/// Legacy public-header container format version.
 pub const FORMAT_VERSION: u16 = 1;
 /// Exact encoded byte length of a v1 header.
 pub const HEADER_LEN: usize = 78;
@@ -15,6 +15,78 @@ pub const SALT_LEN: usize = 32;
 pub const NONCE_PREFIX_LEN: usize = 15;
 /// Poly1305 authentication tag length in bytes.
 pub const TAG_LEN: usize = 16;
+
+pub const V2_MAGIC: [u8; 4] = *b"VLK2";
+pub const V2_VERSION: u16 = 2;
+pub const V2_META_PLAINTEXT_LEN: usize = 64;
+pub const V2_SLOT_LEN: usize = SALT_LEN + 24 + V2_META_PLAINTEXT_LEN + TAG_LEN;
+pub const V2_ENVELOPE_LEN: usize = V2_SLOT_LEN * 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VaultFormat {
+    #[default]
+    OpaqueV2,
+    LegacyV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2SlotMeta {
+    pub payload_kind: PayloadKind,
+    pub chunk_size: u32,
+    pub stream_offset: u64,
+    pub stream_len: u64,
+    pub nonce_prefix: [u8; NONCE_PREFIX_LEN],
+}
+
+impl V2SlotMeta {
+    pub fn encode(&self) -> [u8; V2_META_PLAINTEXT_LEN] {
+        let mut buf = [0; V2_META_PLAINTEXT_LEN];
+        buf[..4].copy_from_slice(&V2_MAGIC);
+        buf[4..6].copy_from_slice(&V2_VERSION.to_be_bytes());
+        buf[6] = self.payload_kind as u8;
+        buf[8..12].copy_from_slice(&self.chunk_size.to_be_bytes());
+        buf[12..20].copy_from_slice(&self.stream_offset.to_be_bytes());
+        buf[20..28].copy_from_slice(&self.stream_len.to_be_bytes());
+        buf[28..43].copy_from_slice(&self.nonce_prefix);
+        buf
+    }
+
+    pub fn decode(buf: &[u8; V2_META_PLAINTEXT_LEN]) -> Result<Self> {
+        if buf[..4] != V2_MAGIC {
+            return Err(VaultError::InvalidMagic);
+        }
+        let version = u16::from_be_bytes([buf[4], buf[5]]);
+        if version != V2_VERSION {
+            return Err(VaultError::UnsupportedVersion(version));
+        }
+        if buf[7] != 0 || buf[43..].iter().any(|&byte| byte != 0) {
+            return Err(VaultError::InvalidHeader(
+                "non-zero v2 reserved field".into(),
+            ));
+        }
+        let chunk_size = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+        if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size) {
+            return Err(VaultError::InvalidHeader(
+                "v2 chunk size out of range".into(),
+            ));
+        }
+        let stream_offset = u64::from_be_bytes(buf[12..20].try_into().unwrap());
+        let stream_len = u64::from_be_bytes(buf[20..28].try_into().unwrap());
+        if stream_offset < V2_ENVELOPE_LEN as u64
+            || stream_len < (5 + TAG_LEN) as u64
+            || stream_offset.checked_add(stream_len).is_none()
+        {
+            return Err(VaultError::InvalidHeader("invalid v2 stream range".into()));
+        }
+        Ok(Self {
+            payload_kind: PayloadKind::from_byte(buf[6])?,
+            chunk_size,
+            stream_offset,
+            stream_len,
+            nonce_prefix: buf[28..43].try_into().unwrap(),
+        })
+    }
+}
 
 /// Default plaintext chunk size (1 MiB).
 pub const DEFAULT_CHUNK_SIZE: u32 = 1024 * 1024;

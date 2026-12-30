@@ -17,9 +17,6 @@ pub fn random_hex(num_bytes: usize) -> Result<String> {
 
 /// Returns `true` if `meta` represents a symlink or Windows NTFS reparse point (e.g. junction).
 pub fn is_symlink_or_reparse(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -28,7 +25,7 @@ pub fn is_symlink_or_reparse(meta: &Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Summary statistics for a file or folder before locking.
@@ -129,18 +126,9 @@ impl TempFileGuard {
         &self.path
     }
 
-    /// Atomically moves the completed temporary file into `dest`.
+    /// Moves the completed temporary file into `dest`, backing up an overwritten file.
     pub fn persist(mut self, dest: &Path, overwrite: bool) -> Result<()> {
-        if dest.exists() && !overwrite {
-            return Err(VaultError::AlreadyExists(dest.to_path_buf()));
-        }
-        if dest.exists() && overwrite {
-            if dest.is_dir() {
-                return Err(VaultError::AlreadyExists(dest.to_path_buf()));
-            }
-            fs::remove_file(dest)?;
-        }
-        fs::rename(&self.path, dest)?;
+        replace_staged(&self.path, dest, overwrite, false)?;
         self.armed = false;
         Ok(())
     }
@@ -185,22 +173,7 @@ impl TempDirGuard {
 
     /// Moves a staged file or folder into `final_dest`, refusing overwrite unless requested.
     pub fn commit_entry(&self, staged: &Path, final_dest: &Path, overwrite: bool) -> Result<()> {
-        if final_dest.exists() {
-            if !overwrite {
-                return Err(VaultError::AlreadyExists(final_dest.to_path_buf()));
-            }
-            let meta = fs::symlink_metadata(final_dest)?;
-            if is_symlink_or_reparse(&meta) {
-                return Err(VaultError::AlreadyExists(final_dest.to_path_buf()));
-            }
-            if meta.is_dir() {
-                fs::remove_dir_all(final_dest)?;
-            } else {
-                fs::remove_file(final_dest)?;
-            }
-        }
-        fs::rename(staged, final_dest)?;
-        Ok(())
+        replace_staged(staged, final_dest, overwrite, true)
     }
 }
 
@@ -210,6 +183,46 @@ impl Drop for TempDirGuard {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+fn replace_staged(staged: &Path, dest: &Path, overwrite: bool, allow_dir: bool) -> Result<()> {
+    let meta = match fs::symlink_metadata(dest) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return fs::rename(staged, dest).map_err(Into::into);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !overwrite || is_symlink_or_reparse(&meta) || (meta.is_dir() && !allow_dir) {
+        return Err(VaultError::AlreadyExists(dest.to_path_buf()));
+    }
+
+    let backup = loop {
+        let candidate = dest.with_file_name(format!(".vaultlock-backup-{}", random_hex(12)?));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break candidate,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    fs::rename(dest, &backup)?;
+    if let Err(commit_error) = fs::rename(staged, dest) {
+        if let Err(restore_error) = fs::rename(&backup, dest) {
+            return Err(std::io::Error::other(format!(
+                "could not replace {} ({commit_error}) or restore its backup at {} ({restore_error})",
+                dest.display(),
+                backup.display()
+            ))
+            .into());
+        }
+        return Err(commit_error.into());
+    }
+    if meta.is_dir() {
+        fs::remove_dir_all(&backup)?;
+    } else {
+        fs::remove_file(&backup)?;
+    }
+    Ok(())
 }
 
 /// Removes a file or folder directly (bypassing the Recycle Bin).
@@ -236,6 +249,22 @@ pub fn default_lock_output(input: &Path) -> PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
     }
+}
+
+/// Returns a neutral, randomly named output path without embedding the input name.
+pub fn disguised_lock_output(input: &Path, vault_dir: Option<&Path>) -> Result<PathBuf> {
+    let dir = vault_dir
+        .or_else(|| input.parent())
+        .unwrap_or_else(|| Path::new(""));
+    for _ in 0..16 {
+        let candidate = dir.join(format!("{}.dat", random_hex(6)?));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(VaultError::AlreadyExists(dir.to_path_buf()))
 }
 
 /// Returns the default output parent directory for unlocking `vault`.
