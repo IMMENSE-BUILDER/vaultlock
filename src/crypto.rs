@@ -1,5 +1,8 @@
 use crate::error::{Result, VaultError};
-use crate::format::{HEADER_LEN, KdfParams, NONCE_PREFIX_LEN, TAG_LEN, VaultHeader};
+use crate::format::{
+    KdfParams, MAGIC, NONCE_PREFIX_LEN, SALT_LEN, TAG_LEN, V2_META_PLAINTEXT_LEN, V2_SLOT_LEN,
+    V2SlotMeta, VaultHeader,
+};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{
     Key, XChaCha20Poly1305, XNonce,
@@ -53,6 +56,60 @@ fn make_cipher(key: &DerivedKey) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new(&key_arr)
 }
 
+pub fn random_v2_slot() -> Result<[u8; V2_SLOT_LEN]> {
+    let mut slot = [0; V2_SLOT_LEN];
+    getrandom::fill(&mut slot).map_err(|e| VaultError::Crypto(e.to_string()))?;
+    Ok(slot)
+}
+
+const V2_SLOT_PREFIX_LEN: usize = SALT_LEN + 24;
+
+pub fn encrypt_v2_slot(
+    meta: &V2SlotMeta,
+    password: &str,
+    kdf: KdfParams,
+) -> Result<[u8; V2_SLOT_LEN]> {
+    Ok(seal_v2_slot(meta, password, kdf)?.0)
+}
+
+pub(crate) fn seal_v2_slot(
+    meta: &V2SlotMeta,
+    password: &str,
+    kdf: KdfParams,
+) -> Result<([u8; V2_SLOT_LEN], DerivedKey)> {
+    let mut slot = random_v2_slot()?;
+    while slot.starts_with(&MAGIC) {
+        slot = random_v2_slot()?;
+    }
+    let (aad, data) = slot.split_at_mut(V2_SLOT_PREFIX_LEN);
+    let (buf, tag_bytes) = data.split_at_mut(V2_META_PLAINTEXT_LEN);
+    let key = derive_key(password, &aad[..SALT_LEN], kdf)?;
+    let nonce = XNonce::try_from(&aad[SALT_LEN..]).expect("fixed nonce size");
+    buf.copy_from_slice(&meta.encode());
+    let tag = make_cipher(&key)
+        .encrypt_inout_detached(&nonce, aad, buf.into())
+        .map_err(|_| VaultError::Crypto("v2 metadata encryption failed".into()))?;
+    tag_bytes.copy_from_slice(tag.as_slice());
+    Ok((slot, key))
+}
+
+pub fn decrypt_v2_slot(
+    slot: &[u8; V2_SLOT_LEN],
+    password: &str,
+    kdf: KdfParams,
+) -> Result<(V2SlotMeta, [u8; V2_META_PLAINTEXT_LEN], DerivedKey)> {
+    let (aad, data) = slot.split_at(V2_SLOT_PREFIX_LEN);
+    let (ciphertext, tag_bytes) = data.split_at(V2_META_PLAINTEXT_LEN);
+    let key = derive_key(password, &aad[..SALT_LEN], kdf)?;
+    let nonce = XNonce::try_from(&aad[SALT_LEN..]).expect("fixed nonce size");
+    let mut buf: [u8; V2_META_PLAINTEXT_LEN] = ciphertext.try_into().unwrap();
+    let tag = chacha20poly1305::Tag::try_from(tag_bytes).expect("fixed tag size");
+    make_cipher(&key)
+        .decrypt_inout_detached(&nonce, aad, buf.as_mut_slice().into(), &tag)
+        .map_err(|_| VaultError::AuthenticationFailed)?;
+    Ok((V2SlotMeta::decode(&buf)?, buf, key))
+}
+
 /// Converts a `VaultError` into an `std::io::Error` while preserving the typed error
 /// so callers can downcast cleanly when unwinding out of `std::io::copy` or `tar`.
 pub fn vault_err_to_io(err: VaultError) -> std::io::Error {
@@ -75,6 +132,7 @@ pub fn io_err_to_vault(err: std::io::Error) -> VaultError {
             VaultError::CorruptPayload(s) => VaultError::CorruptPayload(s.clone()),
             VaultError::InvalidHeader(s) => VaultError::InvalidHeader(s.clone()),
             VaultError::InvalidMagic => VaultError::InvalidMagic,
+            VaultError::OpaqueHeader => VaultError::OpaqueHeader,
             VaultError::UnsupportedVersion(v) => VaultError::UnsupportedVersion(*v),
             VaultError::EmptyPassword => VaultError::EmptyPassword,
             VaultError::Crypto(s) => VaultError::Crypto(s.clone()),
@@ -97,7 +155,7 @@ pub fn io_err_to_vault(err: std::io::Error) -> VaultError {
 pub struct ChunkEncryptWriter<'a, W: Write> {
     inner: W,
     cipher: XChaCha20Poly1305,
-    header_aad: [u8; HEADER_LEN],
+    header_aad: Vec<u8>,
     nonce_prefix: [u8; NONCE_PREFIX_LEN],
     chunk_size: usize,
     chunk_index: u64,
@@ -120,11 +178,24 @@ impl<'a, W: Write> ChunkEncryptWriter<'a, W> {
         let header_aad = header.encode();
         inner.write_all(&header_aad)?;
 
+        Ok(Self::new_stream(
+            inner, header, header_aad, key, cancel, progress,
+        ))
+    }
+
+    pub(crate) fn new_stream(
+        inner: W,
+        header: &VaultHeader,
+        header_aad: impl Into<Vec<u8>>,
+        key: &DerivedKey,
+        cancel: Option<&'a AtomicBool>,
+        progress: Option<&'a mut dyn FnMut(u64)>,
+    ) -> Self {
         let chunk_size = header.chunk_size as usize;
-        Ok(Self {
+        Self {
             inner,
             cipher: make_cipher(key),
-            header_aad,
+            header_aad: header_aad.into(),
             nonce_prefix: header.nonce_prefix,
             chunk_size,
             chunk_index: 0,
@@ -133,7 +204,7 @@ impl<'a, W: Write> ChunkEncryptWriter<'a, W> {
             bytes_in: 0,
             cancel,
             progress,
-        })
+        }
     }
 
     pub fn bytes_written_plaintext(&self) -> u64 {
@@ -220,7 +291,7 @@ impl<W: Write> Write for ChunkEncryptWriter<'_, W> {
 pub struct ChunkDecryptReader<'a, R: Read> {
     inner: R,
     cipher: XChaCha20Poly1305,
-    header_aad: [u8; HEADER_LEN],
+    header_aad: Vec<u8>,
     nonce_prefix: [u8; NONCE_PREFIX_LEN],
     max_ct_len: usize,
     chunk_index: u64,
@@ -238,7 +309,7 @@ impl<'a, R: Read> ChunkDecryptReader<'a, R> {
     pub fn new(
         inner: R,
         header: &VaultHeader,
-        header_aad: [u8; HEADER_LEN],
+        header_aad: impl Into<Vec<u8>>,
         key: &DerivedKey,
         cancel: Option<&'a AtomicBool>,
         progress: Option<&'a mut dyn FnMut(u64)>,
@@ -247,7 +318,7 @@ impl<'a, R: Read> ChunkDecryptReader<'a, R> {
         Self {
             inner,
             cipher: make_cipher(key),
-            header_aad,
+            header_aad: header_aad.into(),
             nonce_prefix: header.nonce_prefix,
             max_ct_len,
             chunk_index: 0,

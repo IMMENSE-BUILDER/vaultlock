@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use vaultlock::{
-    LockOptions, SecurityProfile, UnlockOptions, human_bytes, inspect_header, inspect_vault,
-    lock_path, unlock_path,
+    LockOptions, SecurityProfile, UnlockOptions, VaultError, VaultFormat, human_bytes,
+    inspect_header, inspect_vault, lock_dual_path, lock_path, unlock_path,
 };
 use zeroize::Zeroizing;
 
@@ -12,16 +12,17 @@ fn print_usage() {
 VaultLock CLI — Argon2id + XChaCha20-Poly1305 file & folder locker
 
 USAGE:
-  vaultlock-cli lock <path> [-o <output.vlock>] [--profile standard|high|paranoid] [--delete] [--overwrite]
-  vaultlock-cli unlock <vault.vlock> [-o <output_dir>] [--delete] [--overwrite]
-  vaultlock-cli verify <vault.vlock>
-  vaultlock-cli list <vault.vlock>
-  vaultlock-cli info <vault.vlock>"
+  vaultlock-cli lock <path> [-o <output>] [--hidden <path> | --legacy-v1 [--profile standard|high|paranoid]] [--delete] [--overwrite]
+  vaultlock-cli unlock <vault> [-o <output_dir>] [--delete] [--overwrite]
+  vaultlock-cli verify <vault>
+  vaultlock-cli list <vault>
+  vaultlock-cli info <vault>"
     );
 }
 
 fn prompt_password(prompt: &str) -> Result<Zeroizing<String>, String> {
-    let pw = rpassword::prompt_password(prompt).map_err(|e| format!("failed to read password: {e}"))?;
+    let pw =
+        rpassword::prompt_password(prompt).map_err(|e| format!("failed to read password: {e}"))?;
     if pw.is_empty() {
         return Err("Password cannot be empty.".to_string());
     }
@@ -44,7 +45,9 @@ fn run() -> Result<(), String> {
                 .next()
                 .ok_or_else(|| "Missing input path for 'lock'.".to_string())?;
             let mut output: Option<PathBuf> = None;
-            let mut profile = SecurityProfile::Standard;
+            let mut profile = None;
+            let mut hidden = None;
+            let mut format = VaultFormat::OpaqueV2;
             let mut delete_original = false;
             let mut overwrite = false;
 
@@ -60,17 +63,39 @@ fn run() -> Result<(), String> {
                         let val = rest
                             .next()
                             .ok_or_else(|| "Missing preset after --profile.".to_string())?;
-                        profile = match val.to_ascii_lowercase().as_str() {
+                        profile = Some(match val.to_ascii_lowercase().as_str() {
                             "standard" => SecurityProfile::Standard,
                             "high" => SecurityProfile::High,
                             "paranoid" => SecurityProfile::Paranoid,
-                            other => return Err(format!("Unknown profile '{other}' (use standard, high, or paranoid).")),
-                        };
+                            other => {
+                                return Err(format!(
+                                    "Unknown profile '{other}' (use standard, high, or paranoid)."
+                                ));
+                            }
+                        });
+                    }
+                    "--legacy-v1" => format = VaultFormat::LegacyV1,
+                    "--hidden" => {
+                        let path = rest
+                            .next()
+                            .ok_or_else(|| "Missing path after --hidden.".to_string())?;
+                        hidden = Some(PathBuf::from(path));
                     }
                     "--delete" => delete_original = true,
                     "--overwrite" => overwrite = true,
                     other => return Err(format!("Unknown option '{other}'.")),
                 }
+            }
+
+            if format == VaultFormat::LegacyV1 && hidden.is_some() {
+                return Err(
+                    "--hidden requires opaque v2 and cannot be used with --legacy-v1.".into(),
+                );
+            }
+            if format == VaultFormat::OpaqueV2 && profile.is_some() {
+                return Err(
+                    "--profile requires --legacy-v1; opaque v2 always uses Standard.".into(),
+                );
             }
 
             let pw = prompt_password("Enter password: ")?;
@@ -79,12 +104,24 @@ fn run() -> Result<(), String> {
                 return Err("Passwords do not match.".to_string());
             }
 
-            let mut opts = LockOptions::new(PathBuf::from(input), profile.params());
+            let mut opts =
+                LockOptions::new(PathBuf::from(input), profile.unwrap_or_default().params())
+                    .with_format(format);
             opts.output = output;
             opts.delete_original = delete_original;
             opts.overwrite = overwrite;
 
-            let report = lock_path(&opts, &pw, None, |_| {}).map_err(|e| e.to_string())?;
+            let report = if let Some(hidden) = hidden {
+                let hidden_pw = prompt_password("Enter hidden-layer password: ")?;
+                let hidden_confirm = prompt_password("Confirm hidden-layer password: ")?;
+                if *hidden_pw != *hidden_confirm {
+                    return Err("Hidden-layer passwords do not match.".into());
+                }
+                lock_dual_path(&opts, &pw, &hidden, &hidden_pw, None, |_| {})
+            } else {
+                lock_path(&opts, &pw, None, |_| {})
+            }
+            .map_err(|e| e.to_string())?;
             println!(
                 "Locked \"{}\" ({}) -> {} ({}, {:.2}s)",
                 report.original_name,
@@ -186,8 +223,19 @@ fn run() -> Result<(), String> {
             let vault = rest
                 .next()
                 .ok_or_else(|| "Missing vault path for 'info'.".to_string())?;
-            let (header, size) = inspect_header(PathBuf::from(vault).as_path())
-                .map_err(|e| e.to_string())?;
+            let (header, size) = match inspect_header(PathBuf::from(vault).as_path()) {
+                Ok(info) => info,
+                Err(VaultError::OpaqueHeader) => {
+                    println!(
+                        "Opaque v2 container — header is encrypted; use `verify` or `list` with a password."
+                    );
+                    println!(
+                        "This is only a candidate; the format cannot be confirmed without a password."
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e.to_string()),
+            };
             println!("Format version : v{}", header.version);
             println!("Payload type   : {}", header.payload_kind.label());
             println!("KDF            : {}", header.profile_label());

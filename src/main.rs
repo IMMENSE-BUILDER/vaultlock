@@ -12,7 +12,7 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("VaultLock")
+            .with_title("File Utility")
             .with_inner_size([560.0, 650.0])
             .with_min_inner_size([480.0, 560.0])
             .with_icon(icon),
@@ -21,7 +21,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "VaultLock",
+        "File Utility",
         options,
         Box::new(move |_cc| Ok(Box::new(VaultLockApp::new(initial_path)))),
     )
