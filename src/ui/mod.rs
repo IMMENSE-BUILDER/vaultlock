@@ -517,10 +517,38 @@ impl VaultLockApp {
         hovering
     }
 
+    fn lock_validation_error(&self) -> Option<&'static str> {
+        if self.lock_password.is_empty() {
+            return Some("Enter a password");
+        }
+        if self.lock_password != self.lock_confirm {
+            return Some("Passwords do not match");
+        }
+        if self.hidden_enabled {
+            if self.hidden_path.is_none() {
+                return Some("Choose a second file or folder");
+            }
+            if self.hidden_password.is_empty() {
+                return Some("Enter a second password");
+            }
+            if self.hidden_password != self.hidden_confirm {
+                return Some("Second passwords do not match");
+            }
+            if self.hidden_password == self.lock_password {
+                return Some("Use different passwords for the two layers");
+            }
+        }
+        None
+    }
+
     fn start_lock(&mut self, ctx: &egui::Context) {
         let Some(input) = self.target_path.clone() else {
             return;
         };
+        if let Some(error) = self.lock_validation_error() {
+            self.banner = Some(ResultBanner::Error(error.into()));
+            return;
+        }
         let mut opts = LockOptions::new(input, SecurityProfile::Standard.params());
         opts.vault_dir = self.vault_dir.clone();
         opts.delete_original = self.delete_original_on_lock;
@@ -1012,13 +1040,7 @@ impl VaultLockApp {
 
         let ready = !busy
             && matches!(self.target_info, Some(TargetInfo::FileOrFolder(_)))
-            && !self.lock_password.is_empty()
-            && self.lock_password == self.lock_confirm
-            && (!self.hidden_enabled
-                || (self.hidden_path.is_some()
-                    && !self.hidden_password.is_empty()
-                    && self.hidden_password == self.hidden_confirm
-                    && self.hidden_password != self.lock_password));
+            && self.lock_validation_error().is_none();
         ui.add_space(8.0);
         if primary_button(ui, p, "Lock", ready) {
             if self.delete_original_on_lock {
@@ -1715,6 +1737,49 @@ pub fn build_app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_lock_rejects_invalid_passwords_before_starting_a_job() {
+        let ctx = egui::Context::default();
+        let mut app = VaultLockApp::new(None);
+        app.target_path = Some(PathBuf::from("first.txt"));
+        app.hidden_path = Some(PathBuf::from("second.txt"));
+        for (primary, confirm, hidden, second, second_confirm, expected) in [
+            ("", "", false, "", "", "Enter a password"),
+            ("one", "other", false, "", "", "Passwords do not match"),
+            ("one", "one", true, "", "", "Enter a second password"),
+            (
+                "one",
+                "one",
+                true,
+                "two",
+                "other",
+                "Second passwords do not match",
+            ),
+            (
+                "one",
+                "one",
+                true,
+                "one",
+                "one",
+                "Use different passwords for the two layers",
+            ),
+        ] {
+            app.lock_password = primary.into();
+            app.lock_confirm = confirm.into();
+            app.hidden_enabled = hidden;
+            app.hidden_password = second.into();
+            app.hidden_confirm = second_confirm.into();
+
+            app.start_lock(&ctx);
+
+            assert!(app.active_job.is_none());
+            assert!(matches!(&app.banner, Some(ResultBanner::Error(msg)) if msg == expected));
+        }
+        app.hidden_password = "two".into();
+        app.hidden_confirm = "two".into();
+        assert!(app.lock_validation_error().is_none());
+    }
 
     #[test]
     fn idle_clear_clears_secrets_and_selections_after_input_stops() {
