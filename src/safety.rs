@@ -218,9 +218,9 @@ fn replace_staged(staged: &Path, dest: &Path, overwrite: bool, allow_dir: bool) 
         return Err(commit_error.into());
     }
     if meta.is_dir() {
-        fs::remove_dir_all(&backup)?;
+        let _ = fs::remove_dir_all(&backup);
     } else {
-        fs::remove_file(&backup)?;
+        let _ = fs::remove_file(&backup);
     }
     Ok(())
 }
