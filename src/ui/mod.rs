@@ -88,17 +88,17 @@ struct Palette {
 impl Palette {
     fn dark() -> Self {
         Self {
-            bg: Color32::from_rgb(15, 20, 26),
-            card: Color32::from_rgb(23, 30, 39),
-            card_hover: Color32::from_rgb(29, 38, 49),
-            input_bg: Color32::from_rgb(11, 15, 20),
-            border: Color32::from_rgb(41, 52, 66),
-            text: Color32::from_rgb(232, 238, 245),
-            muted: Color32::from_rgb(138, 152, 168),
-            accent: Color32::from_rgb(16, 185, 129),
-            accent_hover: Color32::from_rgb(52, 211, 153),
-            accent_text: Color32::from_rgb(6, 26, 19),
-            accent_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 30),
+            bg: Color32::BLACK,
+            card: Color32::from_gray(0x0a),
+            card_hover: Color32::from_gray(0x1a),
+            input_bg: Color32::from_gray(0x11),
+            border: Color32::from_gray(0x26),
+            text: Color32::from_gray(0xed),
+            muted: Color32::from_gray(0x88),
+            accent: Color32::WHITE,
+            accent_hover: Color32::from_gray(0xe5),
+            accent_text: Color32::BLACK,
+            accent_soft: Color32::from_gray(0x2e),
             warning: Color32::from_rgb(245, 158, 11),
             warning_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 28),
             danger: Color32::from_rgb(239, 68, 68),
@@ -110,22 +110,22 @@ impl Palette {
 
     fn light() -> Self {
         Self {
-            bg: Color32::from_rgb(243, 246, 249),
-            card: Color32::from_rgb(255, 255, 255),
-            card_hover: Color32::from_rgb(247, 250, 252),
-            input_bg: Color32::from_rgb(240, 243, 247),
-            border: Color32::from_rgb(214, 222, 231),
-            text: Color32::from_rgb(19, 27, 36),
-            muted: Color32::from_rgb(91, 105, 120),
-            accent: Color32::from_rgb(5, 150, 105),
-            accent_hover: Color32::from_rgb(4, 120, 87),
-            accent_text: Color32::from_rgb(255, 255, 255),
-            accent_soft: Color32::from_rgba_unmultiplied(5, 150, 105, 24),
-            warning: Color32::from_rgb(217, 119, 6),
+            bg: Color32::WHITE,
+            card: Color32::from_gray(0xfa),
+            card_hover: Color32::from_gray(0xf2),
+            input_bg: Color32::WHITE,
+            border: Color32::from_gray(0xea),
+            text: Color32::from_gray(0x17),
+            muted: Color32::from_gray(0x66),
+            accent: Color32::BLACK,
+            accent_hover: Color32::from_gray(0x26),
+            accent_text: Color32::WHITE,
+            accent_soft: Color32::from_gray(0xe6),
+            warning: Color32::from_rgb(146, 64, 14),
             warning_soft: Color32::from_rgba_unmultiplied(217, 119, 6, 22),
             danger: Color32::from_rgb(220, 38, 38),
             danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 22),
-            success: Color32::from_rgb(22, 163, 74),
+            success: Color32::from_rgb(21, 112, 61),
             success_soft: Color32::from_rgba_unmultiplied(22, 163, 74, 22),
         }
     }
@@ -145,6 +145,7 @@ pub struct VaultLockApp {
     lock_confirm: String,
     vault_dir: Option<PathBuf>,
     delete_original_on_lock: bool,
+    show_lock_options: bool,
     hidden_enabled: bool,
     hidden_path: Option<PathBuf>,
     hidden_password: String,
@@ -182,6 +183,7 @@ impl VaultLockApp {
             lock_confirm: String::new(),
             vault_dir: None,
             delete_original_on_lock: false,
+            show_lock_options: false,
             hidden_enabled: false,
             hidden_path: None,
             hidden_password: String::new(),
@@ -267,6 +269,7 @@ impl VaultLockApp {
         self.hidden_path = None;
         self.hidden_enabled = false;
         self.delete_original_on_lock = false;
+        self.show_lock_options = false;
         self.delete_vault_on_unlock = false;
         self.overwrite_on_unlock = false;
         self.show_unlock_options = false;
@@ -324,25 +327,34 @@ impl VaultLockApp {
         };
         visuals.panel_fill = p.bg;
         visuals.window_fill = p.card;
+        visuals.window_stroke = Stroke::new(1.0, p.border);
+        visuals.window_corner_radius = CornerRadius::same(8);
+        visuals.weak_text_color = Some(p.muted);
         visuals.extreme_bg_color = p.input_bg;
         visuals.faint_bg_color = p.card_hover;
+        visuals.warn_fg_color = p.warning;
+        visuals.error_fg_color = p.danger;
         visuals.widgets.noninteractive.bg_fill = p.card;
+        visuals.widgets.noninteractive.weak_bg_fill = p.card;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
         visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-        visuals.widgets.inactive.bg_fill = p.card_hover;
+        visuals.widgets.inactive.bg_fill = p.card;
+        visuals.widgets.inactive.weak_bg_fill = p.card;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
         visuals.widgets.hovered.bg_fill = p.card_hover;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+        visuals.widgets.hovered.weak_bg_fill = p.card_hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.muted);
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
         visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
         visuals.widgets.active.bg_fill = p.accent_soft;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.2, p.accent);
+        visuals.widgets.active.weak_bg_fill = p.accent_soft;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.text);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
         visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
@@ -690,34 +702,31 @@ impl VaultLockApp {
 
     fn render_header(&mut self, ui: &mut egui::Ui, p: Palette) {
         ui.horizontal(|ui| {
-            draw_shield_badge(ui, p.accent, p.accent_text, 32.0);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(
-                    RichText::new("File Utility")
-                        .size(19.0)
-                        .strong()
-                        .color(p.text),
-                );
-                ui.label(
-                    RichText::new("Lock or open local files")
-                        .size(11.0)
-                        .color(p.muted),
-                );
-            });
+            ui.label(
+                RichText::new("File Utility")
+                    .size(17.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.add_space(8.0);
+            self.render_tabs(ui, p);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Clear").clicked() {
+                if ui
+                    .button("Clear")
+                    .on_hover_text("Clear passwords, selections, and results")
+                    .clicked()
+                {
                     self.clear_target();
                 }
                 let theme_label = if self.dark_mode { "Light" } else { "Dark" };
-                let btn = egui::Button::new(RichText::new(theme_label).size(12.0).color(p.muted))
-                    .fill(p.card)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(16));
-                if ui.add(btn).clicked() {
+                if ui
+                    .button(theme_label)
+                    .on_hover_text("Switch color theme")
+                    .clicked()
+                {
                     self.dark_mode = !self.dark_mode;
+                    ui.ctx().request_repaint();
                 }
             });
         });
@@ -728,55 +737,25 @@ impl VaultLockApp {
         Frame::new()
             .fill(p.card)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(4))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(3))
             .show(ui, |ui| {
-                ui.columns(2, |cols| {
-                    let tabs = [(AppTab::Lock, "Lock"), (AppTab::Unlock, "Unlock")];
-                    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
-                        let col_ui = &mut cols[idx];
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+                    ui.visuals_mut().selection.bg_fill = p.accent_soft;
+                    ui.visuals_mut().selection.stroke = Stroke::NONE;
+                    for (tab, label) in [(AppTab::Lock, "Lock"), (AppTab::Unlock, "Unlock")] {
                         let selected = self.tab == tab;
-                        let desired = Vec2::new(col_ui.available_width(), 30.0);
-                        let (rect, response) = col_ui.allocate_exact_size(
-                            desired,
-                            if !busy {
-                                Sense::click()
-                            } else {
-                                Sense::hover()
-                            },
-                        );
-                        let fill = if selected {
-                            p.accent
-                        } else if !busy && response.hovered() {
-                            p.card_hover
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let text_color = if selected {
-                            p.accent_text
-                        } else if !busy && response.hovered() {
+                        let button = egui::Button::new(RichText::new(label).color(if selected {
                             p.text
                         } else {
                             p.muted
-                        };
-                        col_ui
-                            .painter()
-                            .rect_filled(rect, CornerRadius::same(8), fill);
-                        let galley = egui::WidgetText::from(
-                            RichText::new(label).size(13.5).strong().color(text_color),
-                        )
-                        .into_galley(
-                            col_ui,
-                            Some(egui::TextWrapMode::Extend),
-                            rect.width(),
-                            egui::TextStyle::Button,
-                        );
-                        let text_pos = rect.center() - galley.size() * 0.5;
-                        col_ui.painter().galley(text_pos, galley, text_color);
-                        if !busy && response.hovered() {
-                            col_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if !busy && response.clicked() && !selected {
+                        }))
+                        .selected(selected)
+                        .frame_when_inactive(selected)
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_enabled(!busy, button).clicked() && !selected {
                             self.clear_target();
                             self.tab = tab;
                         }
@@ -787,15 +766,14 @@ impl VaultLockApp {
 
     fn render_target_card(&mut self, ui: &mut egui::Ui, p: Palette, hovering_file: bool) {
         let busy = self.active_job.is_some();
-        let border_color = if hovering_file { p.accent } else { p.border };
-        let fill_color = if hovering_file { p.accent_soft } else { p.card };
-        let stroke_w = if hovering_file { 2.0 } else { 1.0 };
+        let border_color = if hovering_file { p.muted } else { p.border };
+        let fill_color = if hovering_file { p.card_hover } else { p.card };
 
         Frame::new()
             .fill(fill_color)
-            .stroke(Stroke::new(stroke_w, border_color))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(16, 12))
+            .stroke(Stroke::new(1.0, border_color))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
 
@@ -919,7 +897,7 @@ impl VaultLockApp {
                                 } else {
                                     format!("File  ·  {}", human_bytes(s.total_bytes))
                                 };
-                                ui.label(RichText::new(meta_line).size(11.5).color(p.accent));
+                                ui.label(RichText::new(meta_line).size(11.5).color(p.muted));
                             }
                             Some(TargetInfo::Vault { header, file_size }) => {
                                 let meta_line = format!(
@@ -928,7 +906,7 @@ impl VaultLockApp {
                                     header.profile_label(),
                                     human_bytes(*file_size)
                                 );
-                                ui.label(RichText::new(meta_line).size(11.5).color(p.accent));
+                                ui.label(RichText::new(meta_line).size(11.5).color(p.muted));
                             }
                             Some(TargetInfo::OpaqueFile) => {
                                 ui.label(RichText::new("Enter a password to open or verify").size(11.5).color(p.muted));
@@ -956,25 +934,25 @@ impl VaultLockApp {
 
     fn render_lock_panel(&mut self, ui: &mut egui::Ui, p: Palette, ctx: &egui::Context) {
         let busy = self.active_job.is_some();
-        card_frame(p).show(ui, |ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                private_text_edit(ui, &mut self.lock_password, "Password", true);
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.label(RichText::new("Password").strong());
+            private_text_edit(ui, &mut self.lock_password, "Password", true);
+            if !self.lock_password.is_empty() {
                 let (score, hint) = password_strength(&self.lock_password);
                 render_strength_meter(ui, p, score, hint);
-                private_text_edit(ui, &mut self.lock_confirm, "Confirm password", true);
-                if !self.lock_confirm.is_empty() && self.lock_confirm != self.lock_password {
-                    ui.colored_label(p.danger, "Passwords do not match");
-                }
+            }
+            private_text_edit(ui, &mut self.lock_confirm, "Confirm password", true);
+            if !self.lock_confirm.is_empty() && self.lock_confirm != self.lock_password {
+                ui.colored_label(p.danger, "Passwords do not match");
+            }
 
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Saves as a randomly named .dat file");
-                    if ui.button("Choose vault folder…").clicked()
-                        && let Some(folder) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.vault_dir = Some(folder);
-                    }
-                });
+            ui.label(RichText::new("Saves as a randomly named .dat file").color(p.muted));
+            if options_open(ui, &mut self.show_lock_options) {
+                if ui.button("Choose vault folder…").clicked()
+                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.vault_dir = Some(folder);
+                }
                 if let Some(dir) = &self.vault_dir {
                     ui.label(shorten_middle(&dir.to_string_lossy(), 55));
                 } else {
@@ -984,13 +962,6 @@ impl VaultLockApp {
                     &mut self.delete_original_on_lock,
                     "Delete original after locking",
                 );
-                if self.delete_original_on_lock {
-                    warning_box(
-                        ui,
-                        p,
-                        "Not secure erasure. Keep a backup of important files.",
-                    );
-                }
 
                 if ui
                     .checkbox(&mut self.hidden_enabled, "Hidden Layer (Two Passwords)")
@@ -1035,7 +1006,10 @@ impl VaultLockApp {
                         ui.colored_label(p.danger, "Use different passwords for the two layers");
                     }
                 }
-            });
+            }
+            if self.delete_original_on_lock {
+                warning_box(ui, p, "Delete original is on. This is not secure erasure.");
+            }
         });
 
         let ready = !busy
@@ -1053,46 +1027,39 @@ impl VaultLockApp {
 
     fn render_unlock_panel(&mut self, ui: &mut egui::Ui, p: Palette, ctx: &egui::Context) {
         let busy = self.active_job.is_some();
-        card_frame(p).show(ui, |ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                private_text_edit(ui, &mut self.unlock_password, "Vault password", true);
-                ui.horizontal(|ui| {
-                    ui.label("Restore to:");
-                    let label = self.unlock_output_dir.as_ref().map_or_else(
-                        || "Next to vault".to_string(),
-                        |dir| shorten_middle(&dir.to_string_lossy(), 30),
-                    );
-                    ui.label(label);
-                    if ui.button("Choose folder…").clicked()
-                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.unlock_output_dir = Some(dir);
-                    }
-                });
-                if ui
-                    .button(if self.show_unlock_options {
-                        "Hide options"
-                    } else {
-                        "More options"
-                    })
-                    .clicked()
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.label(RichText::new("Password").strong());
+            private_text_edit(ui, &mut self.unlock_password, "Vault password", true);
+            ui.horizontal(|ui| {
+                ui.label("Restore to:");
+                let label = self.unlock_output_dir.as_ref().map_or_else(
+                    || "Next to vault".to_string(),
+                    |dir| shorten_middle(&dir.to_string_lossy(), 30),
+                );
+                ui.label(RichText::new(label).color(p.muted));
+                if ui.button("Choose folder…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 {
-                    self.show_unlock_options = !self.show_unlock_options;
-                }
-                if self.show_unlock_options {
-                    ui.checkbox(
-                        &mut self.overwrite_on_unlock,
-                        "Overwrite existing destination",
-                    );
-                    ui.checkbox(
-                        &mut self.delete_vault_on_unlock,
-                        "Delete vault after unlocking",
-                    );
-                    if self.delete_vault_on_unlock {
-                        warning_box(ui, p, "Deleting the vault removes all layers.");
-                    }
+                    self.unlock_output_dir = Some(dir);
                 }
             });
+            if options_open(ui, &mut self.show_unlock_options) {
+                ui.checkbox(
+                    &mut self.overwrite_on_unlock,
+                    "Overwrite existing destination",
+                );
+                ui.checkbox(
+                    &mut self.delete_vault_on_unlock,
+                    "Delete vault after unlocking",
+                );
+            }
+            if self.delete_vault_on_unlock {
+                warning_box(
+                    ui,
+                    p,
+                    "Delete vault is on. Deleting the vault removes all layers.",
+                );
+            }
         });
 
         let ready = !busy
@@ -1102,16 +1069,18 @@ impl VaultLockApp {
             )
             && !self.unlock_password.is_empty();
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(ready, egui::Button::new("Unlock")).clicked() {
+        ui.columns(2, |cols| {
+            if primary_button(&mut cols[0], p, "Unlock", ready) {
                 if self.delete_vault_on_unlock {
                     self.confirm_destructive_modal = Some(AppTab::Unlock);
                 } else {
                     self.start_unlock(ctx);
                 }
             }
-            if ui
-                .add_enabled(ready, egui::Button::new("Verify & List"))
+            let verify = &mut cols[1];
+            let size = Vec2::new(verify.available_width(), ACTION_HEIGHT);
+            if verify
+                .add_enabled(ready, egui::Button::new("Verify & List").min_size(size))
                 .clicked()
             {
                 self.start_inspect(ctx);
@@ -1187,83 +1156,74 @@ impl VaultLockApp {
             return;
         };
         ui.add_space(8.0);
-        Frame::new()
-            .fill(p.card)
-            .stroke(Stroke::new(1.2, p.accent))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let elapsed = job.started_at.elapsed().as_secs_f32();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(job.phase.label())
-                            .size(13.0)
-                            .strong()
-                            .color(p.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cancel_btn =
-                            egui::Button::new(RichText::new("Cancel").size(12.0).color(p.danger))
-                                .fill(p.danger_soft)
-                                .stroke(Stroke::new(1.0, p.danger));
-                        if ui.add(cancel_btn).clicked() {
-                            job.cancel.store(true, Ordering::Relaxed);
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-
-                let fraction = if job.phase == OperationPhase::DerivingKey
-                    || job.phase == OperationPhase::Scanning
-                    || job.bytes_total == 0
-                {
-                    None
-                } else {
-                    Some((job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0))
-                };
-
-                if let Some(frac) = fraction {
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .fill(p.accent)
-                            .desired_height(10.0)
-                            .show_percentage(),
-                    );
-                } else {
-                    ui.add(
-                        egui::ProgressBar::new(0.0)
-                            .animate(true)
-                            .fill(p.accent)
-                            .desired_height(10.0),
-                    );
-                }
-
-                ui.horizontal(|ui| {
-                    let bytes_txt = if job.bytes_total > 0 {
-                        format!(
-                            "{} / {}",
-                            human_bytes(job.bytes_done.min(job.bytes_total)),
-                            human_bytes(job.bytes_total)
-                        )
-                    } else {
-                        job.label.clone()
-                    };
-                    ui.label(RichText::new(bytes_txt).size(11.5).color(p.muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let speed = if elapsed > 0.25 && job.bytes_done > 0 {
-                            format!(
-                                "{:.1} MiB/s  ·  {:.1}s",
-                                (job.bytes_done as f64 / 1_048_576.0) / elapsed as f64,
-                                elapsed
-                            )
-                        } else {
-                            format!("{elapsed:.1}s")
-                        };
-                        ui.label(RichText::new(speed).size(11.5).color(p.muted));
-                    });
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let elapsed = job.started_at.elapsed().as_secs_f32();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(job.phase.label())
+                        .size(13.0)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
                 });
             });
+            ui.add_space(6.0);
+
+            let fraction = if job.phase == OperationPhase::DerivingKey
+                || job.phase == OperationPhase::Scanning
+                || job.bytes_total == 0
+            {
+                None
+            } else {
+                Some((job.bytes_done as f32 / job.bytes_total as f32).clamp(0.0, 1.0))
+            };
+
+            if let Some(frac) = fraction {
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(p.accent)
+                        .desired_height(10.0)
+                        .show_percentage(),
+                );
+            } else {
+                ui.add(
+                    egui::ProgressBar::new(0.0)
+                        .animate(true)
+                        .fill(p.accent)
+                        .desired_height(10.0),
+                );
+            }
+
+            ui.horizontal(|ui| {
+                let bytes_txt = if job.bytes_total > 0 {
+                    format!(
+                        "{} / {}",
+                        human_bytes(job.bytes_done.min(job.bytes_total)),
+                        human_bytes(job.bytes_total)
+                    )
+                } else {
+                    job.label.clone()
+                };
+                ui.label(RichText::new(bytes_txt).size(11.5).color(p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let speed = if elapsed > 0.25 && job.bytes_done > 0 {
+                        format!(
+                            "{:.1} MiB/s  ·  {:.1}s",
+                            (job.bytes_done as f64 / 1_048_576.0) / elapsed as f64,
+                            elapsed
+                        )
+                    } else {
+                        format!("{elapsed:.1}s")
+                    };
+                    ui.label(RichText::new(speed).size(11.5).color(p.muted));
+                });
+            });
+        });
     }
 
     fn render_banner(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -1284,7 +1244,7 @@ impl VaultLockApp {
                 Frame::new()
                     .fill(p.success_soft)
                     .stroke(Stroke::new(1.0, p.success))
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1327,7 +1287,7 @@ impl VaultLockApp {
                 Frame::new()
                     .fill(p.danger_soft)
                     .stroke(Stroke::new(1.0, p.danger))
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1436,6 +1396,7 @@ impl eframe::App for VaultLockApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
+        ui.set_style(ctx.global_style());
         self.poll_background(&ctx);
         let hovering = self.handle_drops(&ctx);
         self.clear_when_idle(&ctx);
@@ -1469,14 +1430,14 @@ impl eframe::App for VaultLockApp {
             .show(ui, |ui| {
                 self.render_header(ui, p);
                 ui.add_space(8.0);
-                self.render_tabs(ui, p);
+                ui.separator();
                 ui.add_space(8.0);
 
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.render_target_card(ui, p, hovering);
-                        ui.add_space(8.0);
+                        ui.add_space(12.0);
 
                         match self.tab {
                             AppTab::Lock => self.render_lock_panel(ui, p, &ctx),
@@ -1496,6 +1457,7 @@ fn private_text_edit(ui: &mut egui::Ui, value: &mut String, hint: &str, password
     let mut edit = egui::TextEdit::singleline(value)
         .hint_text(hint)
         .password(password)
+        .margin(Margin::symmetric(10, 7))
         .desired_width(if password { f32::INFINITY } else { 140.0 })
         .show(ui);
     edit.state.clear_undoer();
@@ -1506,44 +1468,45 @@ fn card_frame(p: Palette) -> Frame {
     Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 10))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(14))
 }
 
-fn primary_button(ui: &mut egui::Ui, p: Palette, label: &str, enabled: bool) -> bool {
-    let desired = Vec2::new(ui.available_width(), 38.0);
-    let (rect, response) = ui.allocate_exact_size(
-        desired,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let fill = if !enabled {
-        p.card_hover
-    } else if response.is_pointer_button_down_on() {
-        p.accent
-    } else if response.hovered() {
-        p.accent_hover
+fn options_open(ui: &mut egui::Ui, expanded: &mut bool) -> bool {
+    let label = if *expanded {
+        "Hide options"
     } else {
-        p.accent
+        "More options"
     };
-    let text_color = if enabled { p.accent_text } else { p.muted };
-    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
-    let galley = egui::WidgetText::from(RichText::new(label).size(14.0).strong().color(text_color))
-        .into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            rect.width(),
-            egui::TextStyle::Button,
-        );
-    let text_pos = rect.center() - galley.size() * 0.5;
-    ui.painter().galley(text_pos, galley, text_color);
-    if enabled && response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if ui
+        .add(egui::Button::new(label).frame_when_inactive(false))
+        .clicked()
+    {
+        *expanded = !*expanded;
     }
-    enabled && response.clicked()
+    *expanded
+}
+
+const ACTION_HEIGHT: f32 = 38.0;
+
+fn primary_button(ui: &mut egui::Ui, p: Palette, label: &str, enabled: bool) -> bool {
+    let size = Vec2::new(ui.available_width(), ACTION_HEIGHT);
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = if enabled { p.accent } else { p.card_hover };
+        widgets.hovered.weak_bg_fill = p.accent_hover;
+        widgets.active.weak_bg_fill = p.accent_hover;
+        let color = if enabled { p.accent_text } else { p.muted };
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(label).strong().color(color))
+                .min_size(size)
+                .stroke(Stroke::new(1.0, p.border)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    })
+    .inner
 }
 
 fn warning_box(ui: &mut egui::Ui, p: Palette, text: &str) {
@@ -1592,7 +1555,7 @@ enum TargetIcon {
 fn draw_target_icon(ui: &mut egui::Ui, kind: TargetIcon, p: Palette, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(10), p.accent_soft);
+    painter.rect_filled(rect, CornerRadius::same(8), p.accent_soft);
     let c = rect.center();
     match kind {
         TargetIcon::Vault => {
@@ -1635,22 +1598,6 @@ fn draw_target_icon(ui: &mut egui::Ui, kind: TargetIcon, p: Palette, size: f32) 
     }
 }
 
-fn draw_shield_badge(ui: &mut egui::Ui, bg: Color32, fg: Color32, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(10), bg);
-    let c = rect.center();
-    let body = egui::Rect::from_center_size(c + Vec2::new(0.0, 3.0), Vec2::new(14.0, 10.5));
-    painter.rect_stroke(
-        egui::Rect::from_center_size(c + Vec2::new(0.0, -4.0), Vec2::new(8.5, 9.0)),
-        CornerRadius::same(4),
-        Stroke::new(2.1, fg),
-        StrokeKind::Middle,
-    );
-    painter.rect_filled(body, CornerRadius::same(2), fg);
-    painter.circle_filled(body.center(), 1.8, bg);
-}
-
 fn shorten_middle(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars || max_chars < 10 {
@@ -1687,7 +1634,7 @@ pub fn build_app_icon() -> egui::IconData {
         for x in 0..w {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
-            // Rounded emerald square badge
+            // Rounded square badge
             let dx = (fx - 16.0).abs() - 8.5;
             let dy = (fy - 16.0).abs() - 8.5;
             let dist =
@@ -1697,9 +1644,7 @@ pub fn build_app_icon() -> egui::IconData {
                 continue;
             }
             let grad = (fy / 32.0).clamp(0.0, 1.0);
-            let mut r = 16.0 * (1.0 - grad) + 5.0 * grad;
-            let mut g = 198.0 * (1.0 - grad) + 142.0 * grad;
-            let mut b = 138.0 * (1.0 - grad) + 98.0 * grad;
+            let mut shade = 54.0 * (1.0 - grad) + 10.0 * grad;
 
             // Padlock body
             let in_body = (9.5..=22.5).contains(&fx) && (14.5..=24.5).contains(&fy);
@@ -1715,15 +1660,11 @@ pub fn build_app_icon() -> egui::IconData {
                 || ((15.0..=17.0).contains(&fx) && (18.8..=22.0).contains(&fy));
 
             if (in_body || in_shackle) && !in_keyhole {
-                r = 248.0;
-                g = 252.0;
-                b = 250.0;
+                shade = 250.0;
             }
             alpha = alpha.clamp(0.0, 1.0);
             let idx = (y * w + x) * 4;
-            rgba[idx] = r as u8;
-            rgba[idx + 1] = g as u8;
-            rgba[idx + 2] = b as u8;
+            rgba[idx..idx + 3].fill(shade as u8);
             rgba[idx + 3] = (alpha * 255.0) as u8;
         }
     }
@@ -1737,6 +1678,27 @@ pub fn build_app_icon() -> egui::IconData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn applying_the_theme_updates_canvas_input_and_text_colors() {
+        let ctx = egui::Context::default();
+        let mut app = VaultLockApp::new(None);
+        for (dark, canvas, input, text) in [
+            (true, 0x00, 0x11, 0xed),
+            (false, 0xff, 0xff, 0x17),
+            (true, 0x00, 0x11, 0xed),
+        ] {
+            app.dark_mode = dark;
+            app.apply_theme(&ctx);
+            let style = ctx.global_style();
+            assert_eq!(style.visuals.panel_fill, Color32::from_gray(canvas));
+            assert_eq!(
+                style.visuals.text_edit_bg_color(),
+                Color32::from_gray(input)
+            );
+            assert_eq!(style.visuals.text_color(), Color32::from_gray(text));
+        }
+    }
 
     #[test]
     fn start_lock_rejects_invalid_passwords_before_starting_a_job() {
@@ -1789,6 +1751,7 @@ mod tests {
         app.hidden_path = Some(PathBuf::from("second.txt"));
         app.unlock_password = "test password".into();
         app.hidden_password = "other test password".into();
+        app.show_lock_options = true;
         app.banner = Some(ResultBanner::Error("test result".into()));
         let inactive_for = Duration::from_secs(181);
         app.last_activity = Instant::now() - inactive_for;
@@ -1812,6 +1775,7 @@ mod tests {
         assert!(app.hidden_password.is_empty());
         assert!(app.target_path.is_none());
         assert!(app.hidden_path.is_none());
+        assert!(!app.show_lock_options);
         assert!(app.banner.is_none());
     }
 }
