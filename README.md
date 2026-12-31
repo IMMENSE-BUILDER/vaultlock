@@ -13,6 +13,17 @@ A lightweight, secure, standalone Windows file and folder locker built in **Rust
 
 ---
 
+## Download Portable Windows App
+
+1. Open [GitHub Releases](https://github.com/IMMENSE-BUILDER/vaultlock/releases) and download `vaultlock.exe` from the latest release’s **Assets**.
+2. Double-click it on your Windows x64 PC. No installer or Rust setup is required.
+
+To update an existing portable copy, close the app and replace the old `vaultlock.exe` with the new one. Keep your vault files; you do not need to move or replace them.
+
+For the command-line tool as well, download `vaultlock-windows-x64.zip` and extract it.
+
+---
+
 ## Why VaultLock?
 
 Simple `.bat` or `.vbs` "folder lockers" store your password in plain text and only hide files from casual glances. **VaultLock** replaces those tricks with real, audited cryptography in a single portable executable:

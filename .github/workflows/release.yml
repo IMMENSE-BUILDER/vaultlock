@@ -1,0 +1,81 @@
+name: Windows Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (leave blank to build artifacts only)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build portable executables
+        run: cargo build --release --locked
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: Compress-Archive -Path target/release/vaultlock.exe, target/release/vaultlock-cli.exe, README.md -DestinationPath vaultlock-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vaultlock-windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/vaultlock.exe
+            vaultlock-windows-x64.zip
+
+      - name: Verify manual release tag
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          git fetch --tags --force
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not fetch tags to verify the release tag."
+          }
+
+          $tagRef = "refs/tags/$env:RELEASE_TAG"
+          git show-ref --exists $tagRef
+          if ($LASTEXITCODE -eq 2) {
+            exit 0
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not check whether release tag '$env:RELEASE_TAG' exists."
+          }
+
+          $tagCommit = git rev-parse --verify "${tagRef}^{commit}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release tag '$env:RELEASE_TAG' does not resolve to a commit."
+          }
+          if ($tagCommit -ne $env:GITHUB_SHA) {
+            Write-Error "Release tag '$env:RELEASE_TAG' points to $tagCommit, not the built commit $env:GITHUB_SHA. Choose a new tag or run the workflow at the tagged commit." -ErrorAction Continue
+            exit 1
+          }
+
+      - name: Publish Windows release
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            target/release/vaultlock.exe
+            vaultlock-windows-x64.zip
