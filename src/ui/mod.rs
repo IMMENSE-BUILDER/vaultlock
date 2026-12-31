@@ -972,39 +972,37 @@ impl VaultLockApp {
                     self.hidden_password.zeroize();
                     self.hidden_confirm.zeroize();
                 }
-                if self.hidden_enabled {
-                    ui.label("Add a second item that opens with a different password.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Choose second file…").clicked()
-                            && let Some(path) = rfd::FileDialog::new().pick_file()
-                        {
-                            self.hidden_path = Some(path);
-                        }
-                        if ui.button("Choose second folder…").clicked()
-                            && let Some(path) = rfd::FileDialog::new().pick_folder()
-                        {
-                            self.hidden_path = Some(path);
-                        }
-                    });
-                    if let Some(path) = &self.hidden_path {
-                        ui.label(shorten_middle(&path.to_string_lossy(), 55));
-                    }
-                    private_text_edit(ui, &mut self.hidden_password, "Second password", true);
-                    private_text_edit(
-                        ui,
-                        &mut self.hidden_confirm,
-                        "Confirm second password",
-                        true,
-                    );
-                    if !self.hidden_confirm.is_empty()
-                        && self.hidden_confirm != self.hidden_password
+            }
+            if self.hidden_enabled {
+                ui.label("Add a second item that opens with a different password.");
+                ui.horizontal(|ui| {
+                    if ui.button("Choose second file…").clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_file()
                     {
-                        ui.colored_label(p.danger, "Second passwords do not match");
-                    } else if !self.hidden_password.is_empty()
-                        && self.hidden_password == self.lock_password
-                    {
-                        ui.colored_label(p.danger, "Use different passwords for the two layers");
+                        self.hidden_path = Some(path);
                     }
+                    if ui.button("Choose second folder…").clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.hidden_path = Some(path);
+                    }
+                });
+                if let Some(path) = &self.hidden_path {
+                    ui.label(shorten_middle(&path.to_string_lossy(), 55));
+                }
+                private_text_edit(ui, &mut self.hidden_password, "Second password", true);
+                private_text_edit(
+                    ui,
+                    &mut self.hidden_confirm,
+                    "Confirm second password",
+                    true,
+                );
+                if !self.hidden_confirm.is_empty() && self.hidden_confirm != self.hidden_password {
+                    ui.colored_label(p.danger, "Second passwords do not match");
+                } else if !self.hidden_password.is_empty()
+                    && self.hidden_password == self.lock_password
+                {
+                    ui.colored_label(p.danger, "Use different passwords for the two layers");
                 }
             }
             if self.delete_original_on_lock {
@@ -1697,6 +1695,38 @@ mod tests {
                 Color32::from_gray(input)
             );
             assert_eq!(style.visuals.text_color(), Color32::from_gray(text));
+        }
+    }
+
+    #[test]
+    fn hidden_layer_inputs_follow_layer_setting_not_options_visibility() {
+        let ctx = egui::Context::default();
+        let mut app = VaultLockApp::new(None);
+        for hidden_enabled in [false, true] {
+            for show_options in [true, false] {
+                app.hidden_enabled = hidden_enabled;
+                app.show_lock_options = show_options;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.render_lock_panel(ui, app.palette(), &ctx);
+                });
+                output.textures_delta.clear();
+                let has_text = |expected| {
+                    output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
+                    })
+                };
+                for input in [
+                    "Choose second file…",
+                    "Choose second folder…",
+                    "Second password",
+                    "Confirm second password",
+                ] {
+                    assert_eq!(has_text(input), hidden_enabled, "{input}");
+                }
+                for option in ["Choose vault folder…", "Delete original after locking"] {
+                    assert_eq!(has_text(option), show_options, "{option}");
+                }
+            }
         }
     }
 
