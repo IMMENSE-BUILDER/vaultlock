@@ -1,0 +1,52 @@
+name: Windows Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (leave blank to build artifacts only)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build portable executables
+        run: cargo build --release --locked
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: Compress-Archive -Path target/release/vaultlock.exe, target/release/vaultlock-cli.exe, README.md -DestinationPath vaultlock-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vaultlock-windows-x64
+          if-no-files-found: error
+          path: |
+            target/release/vaultlock.exe
+            vaultlock-windows-x64.zip
+
+      - name: Publish Windows release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            target/release/vaultlock.exe
+            vaultlock-windows-x64.zip
